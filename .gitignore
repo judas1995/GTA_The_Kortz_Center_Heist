@@ -4,6 +4,7 @@ data/
 # 打包產物
 dist/
 build/
+*.exe
 *.spec.bak
 
 # Python

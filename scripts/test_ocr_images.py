@@ -1,4 +1,5 @@
-"""離線驗證腳本：對根目錄的範例截圖跑完整 OCR + parser 管線，並與已知期望值比對。
+"""離線驗證腳本：對 tests/fixtures/ocr 的範例截圖跑完整 OCR + parser
+管線，並與已知期望值比對。
 
 增補（唯一前綴 fallback，端到端展品命中率）：純字串嚴格比對（見下方
 ``compare``）不是有意義的驗收標準——模糊比對本來就是為了吸收 OCR 誤字才
@@ -76,6 +77,7 @@ from typing import Any
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
+FIXTURE_DIR = ROOT / "tests" / "fixtures" / "ocr"
 sys.path.insert(0, str(ROOT))
 
 from app import config, services  # noqa: E402
@@ -261,7 +263,7 @@ def run_group(
     price_correct = 0
     price_total = 0
     for name, expected in cases:
-        path = ROOT / name
+        path = FIXTURE_DIR / name
         if not path.exists():
             print(f"[SKIP] {name}：找不到檔案 {path}")
             continue
@@ -332,7 +334,7 @@ def hit_rate_group(
     total = 0
     misses: list[str] = []
     for name, expected in cases:
-        path = ROOT / name
+        path = FIXTURE_DIR / name
         if not path.exists():
             print(f"[SKIP] {name}：找不到檔案 {path}")
             continue
