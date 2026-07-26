@@ -817,12 +817,17 @@ def test_settings_save_screenshots_roundtrip(tmp_path):
 
 
 def test_settings_ocr_engine_roundtrip_and_validation(tmp_path):
-    """增補（更換 OCR 引擎）：ocr_engine 預設 rapidocr、可切換到 windows、
-    不合法值一律 422（沿用既有 Settings pydantic 驗證機制）。"""
+    """增補（更換 OCR 引擎）：ocr_engine 預設值可切換、不合法值一律 422
+    （沿用既有 Settings pydantic 驗證機制）。預設引擎依分支而異
+    （main=rapidocr、win-ocr-only=windows），因此對照常數而非寫死字串。"""
+    from app import config as config_module
+
     client = make_client(tmp_path)
     with client:
         resp = client.get("/api/settings")
-        assert resp.json()["ocr_engine"] == "rapidocr"
+        # 預設引擎依分支而異（main=rapidocr、win-ocr-only=windows），
+        # 對照 config 的預設值而不是寫死字串。
+        assert resp.json()["ocr_engine"] == config_module.DEFAULT_SETTINGS["ocr_engine"]
 
         resp2 = client.put(
             "/api/settings",
@@ -1161,12 +1166,15 @@ def test_ocr_sighting_with_zero_price_is_flagged_needs_review(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_ocr_status_reports_current_engine_and_availability(tmp_path):
+    from app import config as config_module
+
     client = make_client(tmp_path)
     with client:
         resp = client.get("/api/ocr/status")
         assert resp.status_code == 200
         body = resp.json()
-        assert body["engine"] == "rapidocr"  # 預設引擎
+        # 預設引擎依分支而異，見上。
+        assert body["engine"] == config_module.DEFAULT_SETTINGS["ocr_engine"]
         assert isinstance(body["available"], bool)
         assert isinstance(body["message"], str) and body["message"]
 

@@ -19,10 +19,14 @@ from app.ocr import engine, engine_rapid, engine_windows
 # dispatcher：engine_name 決定要轉發給哪個 backend
 # ---------------------------------------------------------------------------
 
-def test_default_engine_is_rapidocr_when_name_omitted_or_invalid():
-    assert engine.DEFAULT_ENGINE == "rapidocr"
-    assert engine._resolve_engine(None) == "rapidocr"
-    assert engine._resolve_engine("not-a-real-engine") == "rapidocr"
+def test_unknown_engine_name_falls_back_to_default():
+    """不論分支的預設引擎是哪一個（main 是 rapidocr、win-ocr-only 是
+    windows），engine_name 為 None／不合法時都要退回 DEFAULT_ENGINE，
+    而合法名稱一律照傳。刻意對照常數而不是寫死字串，讓同一份測試在
+    兩條分支上都成立。"""
+    assert engine.DEFAULT_ENGINE in engine.VALID_ENGINES
+    assert engine._resolve_engine(None) == engine.DEFAULT_ENGINE
+    assert engine._resolve_engine("not-a-real-engine") == engine.DEFAULT_ENGINE
     assert engine._resolve_engine("windows") == "windows"
     assert engine._resolve_engine("rapidocr") == "rapidocr"
 
@@ -31,11 +35,12 @@ def test_is_ocr_available_dispatches_to_selected_backend(monkeypatch):
     monkeypatch.setattr(engine_rapid, "is_ocr_available", lambda: (True, "rapid ok"))
     monkeypatch.setattr(engine_windows, "is_ocr_available", lambda: (False, "windows not ok"))
 
-    assert engine.is_ocr_available() == (True, "rapid ok")
+    expected_default = (True, "rapid ok") if engine.DEFAULT_ENGINE == "rapidocr" else (False, "windows not ok")
+    assert engine.is_ocr_available() == expected_default
     assert engine.is_ocr_available(engine_name="rapidocr") == (True, "rapid ok")
     assert engine.is_ocr_available(engine_name="windows") == (False, "windows not ok")
-    # 不合法的引擎名稱一律退回預設（rapidocr）。
-    assert engine.is_ocr_available(engine_name="garbage") == (True, "rapid ok")
+    # 不合法的引擎名稱一律退回這條分支的預設引擎。
+    assert engine.is_ocr_available(engine_name="garbage") == expected_default
 
 
 def test_recognize_async_dispatches_to_selected_backend(monkeypatch):
@@ -54,9 +59,12 @@ def test_recognize_async_dispatches_to_selected_backend(monkeypatch):
 
     img = Image.new("RGB", (10, 10))
 
+    expected_default = (
+        "rapid-result" if engine.DEFAULT_ENGINE == "rapidocr" else "windows-result"
+    )
     result_default = asyncio.run(engine.recognize_async(img))
-    assert result_default == "rapid-result"
-    assert calls[-1] == "rapid"
+    assert result_default == expected_default
+    assert calls[-1] == ("rapid" if engine.DEFAULT_ENGINE == "rapidocr" else "windows")
 
     result_windows = asyncio.run(engine.recognize_async(img, engine_name="windows"))
     assert result_windows == "windows-result"
@@ -68,7 +76,9 @@ def test_resolution_warning_dispatches_to_selected_backend(monkeypatch):
     monkeypatch.setattr(engine_windows, "resolution_warning", lambda image: "低解析度警告")
 
     img = Image.new("RGB", (10, 10))
-    assert engine.resolution_warning(img) is None
+    # 明確指定引擎：這個測試驗的是「分派到哪個 backend」，不該依賴
+    # 哪一條分支的預設引擎（main=rapidocr、win-ocr-only=windows）。
+    assert engine.resolution_warning(img, engine_name="rapidocr") is None
     assert engine.resolution_warning(img, engine_name="windows") == "低解析度警告"
 
 

@@ -217,7 +217,8 @@ def test_dispatcher_resolution_warning_differs_by_engine():
     from app.ocr import engine
 
     small = Image.new("RGB", (307, 374))  # 720p + 預設區域的等效裁切尺寸
-    assert engine.resolution_warning(small) is None
+    # 一律明確指定引擎：預設引擎依分支而異（main=rapidocr、
+    # win-ocr-only=windows），這裡驗的是兩個 backend 各自的門檻語意。
     assert engine.resolution_warning(small, engine_name="rapidocr") is None
     warning = engine.resolution_warning(small, engine_name="windows")
     assert warning is not None
@@ -226,6 +227,6 @@ def test_dispatcher_resolution_warning_differs_by_engine():
     # RapidOCR 也不是完全沒有下限：明顯框錯（幾乎不可能有文字）的極端小
     # 區域仍然要提醒使用者重新框選。
     tiny = Image.new("RGB", (10, 10))
-    tiny_warning = engine.resolution_warning(tiny)
+    tiny_warning = engine.resolution_warning(tiny, engine_name="rapidocr")
     assert tiny_warning is not None
     assert "重新框選" in tiny_warning

@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import threading
 import re
 from typing import Optional
 
@@ -101,6 +102,24 @@ _CONTENT_HINT_RE = re.compile(r"[\d價值]")
 _ENGINE = None  # 快取住的 OcrEngine 實例（跨呼叫重用，避免重複初始化）
 _ENGINE_LABEL: Optional[str] = None
 
+# WinRT 的 OcrEngine 不能被多個執行緒同時使用——實測（三個執行緒各辨識 4 次）
+# 會有三分之一的呼叫丟 OSError [WinError -2147467260]「操作已中止」。
+#
+# 這在「背景監看 watcher（自己的執行緒＋自己的 event loop）」與「API 端點
+# （uvicorn 的 event loop）」同時要 OCR 時就是常態：校準頁按下「測試 OCR」
+# 大約一半機率回 500。REVIEW-5 把「_get_engine 沒有鎖」列為 LOW-3、判斷
+# 「備援路徑、影響很小」而延後——但同一輪的 HIGH-3 修法把 watcher 改成
+# 無條件啟動之後，並行使用就從例外變成常態，這個判斷因此失效。
+#
+# _INIT_LOCK：保護「建立並快取引擎」這段（double-checked locking），
+#             避免兩個執行緒同時初始化、或讀到 label 還沒寫好的中間狀態。
+# _INFER_LOCK：序列化「整段辨識」。注意它是 threading.Lock 而不是
+#             asyncio.Lock——兩個呼叫端分屬**不同的 event loop**
+#             （watcher 自己起一個），asyncio.Lock 只在單一 loop 內有效，
+#             擋不住跨 loop 的並行。
+_INIT_LOCK = threading.Lock()
+_INFER_LOCK = threading.Lock()
+
 _INSTALL_HINT = (
     "找不到可用的繁體中文 Windows OCR 語言套件。"
     "請至「設定 > 時間與語言 > 語言與地區」，新增或編輯「中文（繁體，台灣）」，"
@@ -146,10 +165,14 @@ def _get_engine():
     global _ENGINE, _ENGINE_LABEL
     if _ENGINE is not None:
         return _ENGINE
-    engine, label = _create_engine()
-    _ENGINE = engine
-    _ENGINE_LABEL = label
-    return _ENGINE
+    with _INIT_LOCK:
+        # double-checked：可能在等鎖的期間已經被別的執行緒建好了。
+        if _ENGINE is not None:
+            return _ENGINE
+        engine, label = _create_engine()
+        _ENGINE_LABEL = label
+        _ENGINE = engine  # 最後才發佈，確保看得到 _ENGINE 就一定看得到 label
+        return _ENGINE
 
 
 def is_ocr_available() -> tuple[bool, str]:
@@ -280,7 +303,7 @@ def _binarize(image: Image.Image, threshold: int) -> Image.Image:
     return image.convert("L").point(lambda p: 255 if p >= threshold else 0).convert("RGB")
 
 
-async def recognize_async(image: Image.Image) -> OcrResult:
+async def _recognize_impl(image: Image.Image) -> OcrResult:
     """對一張 PIL Image 執行 OCR（async，可在既有 event loop 裡直接 await）。
 
     實測遊戲截圖的通知文字字級偏小（原始像素高度約 20px），Windows OCR
@@ -334,6 +357,28 @@ async def recognize_async(image: Image.Image) -> OcrResult:
     return best
 
 
+def _recognize_locked(image: Image.Image) -> OcrResult:
+    """在呼叫端的執行緒上「序列化地」跑完整段辨識。
+
+    每次都用 ``asyncio.run`` 起一個全新的 event loop：WinRT 的 async 操作
+    綁在建立它的 loop 上，共用 loop 反而容易出事，而這裡本來就被 _INFER_LOCK
+    序列化，起一個短命 loop 的成本相對於 OCR 本身可忽略。
+    """
+    with _INFER_LOCK:
+        return asyncio.run(_recognize_impl(image))
+
+
 def recognize(image: Image.Image) -> OcrResult:
     """同步介面（給 scripts/test_ocr_images.py、一般腳本使用）。"""
-    return asyncio.run(recognize_async(image))
+    return _recognize_locked(image)
+
+
+async def recognize_async(image: Image.Image) -> OcrResult:
+    """async 介面：把整段辨識丟到 worker thread。
+
+    不能直接在 coroutine 裡 ``with _INFER_LOCK``——那會在等鎖時卡住整個
+    event loop（uvicorn 的 loop 一卡，所有 API 請求跟著停）。丟到
+    executor 讓阻塞發生在 worker thread 上，事件迴圈保持可用。
+    """
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, _recognize_locked, image)
