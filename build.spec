@@ -59,7 +59,12 @@
   ``get_base_dir()``），由程式在執行期自行建立/讀取。
 """
 
-from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import (
+    collect_all,
+    collect_data_files,
+    collect_dynamic_libs,
+    collect_submodules,
+)
 
 datas = [("app/static", "app/static")]
 binaries = []
@@ -90,6 +95,25 @@ for pkg in ("winsdk", "rapidocr_onnxruntime"):
 # 報告與下面 MEDIUM-5 段落的自我驗證）。修法：明確用 ``collect_data_files``
 # 把 zhconv 的 data files 收進來。
 datas += collect_data_files("zhconv")
+
+# onnxruntime 的 provider bridge DLL（``onnxruntime_providers_shared.dll``）
+# 是**執行期動態載入**、不是連結相依，PyInstaller 的相依分析掃不到它——
+# 而我們只 collect_all 了 rapidocr_onnxruntime，沒有 collect onnxruntime
+# 本身，於是 ``onnxruntime_pybind11_state.pyd`` 進得去、這個 DLL 卻沒有。
+# 後果：exe 一啟動就在主控台最前面噴一行
+#   [W:onnxruntime:...] Init provider bridge failed.
+# 功能上無害（CPU 推論照常，OCR 完全正常），但那個視窗我們還請使用者
+# 「不要關掉」，開頭掛一行看起來像壞掉的警告很容易讓人以為工具有問題。
+# 只有 20KB，收進去把噪音消掉。
+binaries += collect_dynamic_libs("onnxruntime")
+
+# 同 MEDIUM-5 的自我驗證原則：收不到就讓 build 失敗，而不是靜默打出一份
+# 又會噴警告的 exe。
+assert any("onnxruntime_providers_shared" in b[0].lower() for b in binaries), (
+    "collect_dynamic_libs('onnxruntime') 沒有收到 onnxruntime_providers_shared.dll——"
+    "onnxruntime 的安裝或檔案配置可能變了，打包出來的 exe 啟動時會噴 "
+    "'Init provider bridge failed.' 警告。"
+)
 
 # MEDIUM-5：自我驗證，濾/收不到就讓 build 直接失敗，而不是靜默打出一份
 # 缺料的 exe（CRITICAL-1 教訓：這種失效在 build log 裡完全無聲，只有真的
