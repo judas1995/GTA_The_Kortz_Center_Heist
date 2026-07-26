@@ -1,0 +1,25 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "kortz-heist-dev",
+      "runtimeExecutable": "C:\\Users\\moonmoon\\AppData\\Local\\Microsoft\\WindowsApps\\PythonSoftwareFoundation.Python.3.10_qbz5n2kfra8p0\\python.exe",
+      "runtimeArgs": [
+        "main.py"
+      ],
+      "port": 8765
+    },
+    {
+      "name": "kortz-heist-dev-alt",
+      "runtimeExecutable": "C:\\Users\\moonmoon\\AppData\\Local\\Microsoft\\WindowsApps\\PythonSoftwareFoundation.Python.3.10_qbz5n2kfra8p0\\python.exe",
+      "runtimeArgs": [
+        "-m",
+        "uvicorn",
+        "app.api:app",
+        "--port",
+        "8766"
+      ],
+      "port": 8766
+    }
+  ]
+}

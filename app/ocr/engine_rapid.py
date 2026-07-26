@@ -1,0 +1,182 @@
+"""RapidOCR（onnxruntime + PaddleOCR 中文模型）包裝：辨識一張 PIL Image。
+
+增補（更換 OCR 主引擎）：這是**預設**的 OCR 引擎，取代原本的
+``app/ocr/engine_windows.py``（Windows.Media.Ocr，現在是備援）。
+
+換引擎的原因（實測數據，見 SPEC.md 檔尾「增補（更換 OCR 引擎）」）：使用者
+實戰回報 720p 記不到東西，追查後根因是「遊戲用 720p 算圖、放大輸出到
+1440p」，中文細筆畫被插值糊掉——這不是靠 Windows OCR 的多倍率/二值化救援
+能解的，8 張真實 720p 截圖 Windows OCR 價格幾乎全錯，RapidOCR 全對。
+
+跟 ``engine_windows.py`` 的兩個關鍵差異：
+
+1. **不需要語言包**：RapidOCR 把中文辨識模型（ONNX 格式）直接打包在
+   ``rapidocr_onnxruntime`` 這個 pip 套件裡，不依賴作業系統的語言與地區
+   設定，``is_ocr_available()`` 只需要確認 onnxruntime 能不能在這台機器上
+   建立推論 session（極少數太舊、沒有 AVX 指令集的 CPU 可能失敗）。
+2. **座標形狀不同**：Windows OCR 回傳「每個字各自的 bounding box」；
+   RapidOCR 回傳「每一行文字一個四點多邊形 + 整行文字」，沒有逐字座標。
+   ``parser.py`` 既有的黃色偵測 / 佐證截圖 bbox / 名稱切出三個功能都是照著
+   「word 有自己的 x/y/w/h」這個假設寫的，為了不用改 parser 一行邏輯，這裡
+   把每一行的四點框**依字元數等分**成一串合成的 ``OcrWord``（見
+   ``_line_to_ocr_line``）——中日韓文字本身近似等寬，這個近似在實測（黃色
+   偵測、裁圖 bbox、名稱切出，見交付報告）下完全夠用；等分不改變行的
+   最外框（第一個字的左緣＝整行左緣、最後一個字的右緣＝整行右緣、
+   上下緣對所有字都相同＝整行的上下緣），所以 bbox 計算的結果與逐字量測
+   完全一致，只有黃色偵測的取樣點位置是近似值。
+
+RapidOCR 本身的推論是同步、CPU 密集的呼叫（實測單次 0.3~0.7s，依機器而
+定），``recognize_async`` 用 ``run_in_executor`` 丟到 threadpool 執行，
+避免佔住呼叫端的 event loop（watcher 有自己專屬的 event loop，但
+``app/api.py`` 的「測試 OCR」端點跟 uvicorn 共用主 event loop，同步呼叫
+0.3~0.7s 會讓其他請求全部卡住）。
+
+RapidOCR 實例只初始化一次並重用（實測 init ~0.5s），用 lock 序列化實際的
+推論呼叫——onnxruntime 的 session.run 本身通常可以並行呼叫，但這裡只有
+「watcher 背景執行緒」與「使用者手動點『測試 OCR』」兩個呼叫端，幾乎不會
+真的同時發生，用一把鎖把「共用同一個底層 session」這件事的正確性直接鎖死，
+比依賴 onnxruntime 文件保證的執行緒安全細節更省心。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+from typing import Optional
+
+from PIL import Image
+
+from app.ocr.parser import OcrLine, OcrResult, OcrWord
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "OcrWord",
+    "OcrLine",
+    "OcrResult",
+    "is_ocr_available",
+    "recognize",
+    "recognize_async",
+    "resolution_warning",
+]
+
+# 極小的擷取區域（例如使用者在校準頁框錯、只框到幾個像素）— RapidOCR 自己
+# 的偵測模型設定 min_height=30，比這個更矮的圖幾乎不可能偵測到任何文字。
+# 這跟 Windows OCR 的 resolution_warning（720p 就會全滅）語意完全不同：
+# 實測 RapidOCR 在真實 720p（甚至把裁切圖再等比縮小一半，模擬螢幕原生
+# 720p）都能正確讀出名稱與價格（見交付報告），不需要因為解析度低就警告
+# 使用者。這裡只保留一個「明顯不合理」的下限，防呆用。
+_MIN_USABLE_HEIGHT = 60
+
+_ENGINE = None
+_ENGINE_LOCK = threading.Lock()
+
+_INSTALL_HINT = (
+    "RapidOCR（onnxruntime）引擎初始化失敗，這台機器的 CPU 可能不支援"
+    "onnxruntime 需要的指令集（例如較舊機型缺少 AVX）。"
+    "可以到「設定」頁把 OCR 引擎切換為「Windows 內建 OCR」（需要繁體中文"
+    "語言包）當作備援，或確認 rapidocr-onnxruntime / onnxruntime 是否正確安裝。"
+)
+
+
+def _create_engine():
+    """實際建立 RapidOCR 實例（會用到 onnxruntime），失敗時丟出例外。"""
+    from rapidocr_onnxruntime import RapidOCR
+
+    return RapidOCR()
+
+
+def _get_engine():
+    global _ENGINE
+    if _ENGINE is not None:
+        return _ENGINE
+    with _ENGINE_LOCK:
+        if _ENGINE is None:
+            _ENGINE = _create_engine()
+    return _ENGINE
+
+
+def is_ocr_available() -> tuple[bool, str]:
+    """啟動時檢查：回傳 (可用與否, 說明訊息)。"""
+    try:
+        _get_engine()
+        return True, "OCR 引擎就緒（RapidOCR / onnxruntime，內建中文模型，不需要語言包）"
+    except Exception as exc:  # noqa: BLE001 - 任何初始化失敗都視為「不可用」
+        return False, f"{_INSTALL_HINT}（詳細錯誤：{exc}）"
+
+
+def resolution_warning(image: Image.Image) -> Optional[str]:
+    """RapidOCR 對低解析度擷取圖的容忍度遠高於 Windows OCR（見模組頂端說明），
+    這裡只防呆「明顯框錯、幾乎不可能有文字」的極端情況，不是「解析度偏低」
+    警告。"""
+    if image.height >= _MIN_USABLE_HEIGHT and image.width >= _MIN_USABLE_HEIGHT:
+        return None
+    return (
+        "擷取區域過小（{}x{} 像素），可能是校準頁框選範圍有誤，"
+        "OCR 幾乎不可能讀到任何文字。請重新框選 OCR 擷取區域。".format(
+            image.width, image.height
+        )
+    )
+
+
+def _line_to_ocr_line(box: list[list[float]], text: str) -> Optional[OcrLine]:
+    """把 RapidOCR 一行的四點多邊形 + 文字，轉成 parser 既有邏輯需要的
+    ``OcrLine``（依字元數等分出合成的逐字 ``OcrWord``）。
+
+    ``box``：``[[x0,y0],[x1,y1],[x2,y2],[x3,y3]]``（PaddleOCR 慣例：左上→
+    右上→右下→左下），實測遊戲畫面文字是水平的，這裡不處理旋轉，一律取
+    四點的外接矩形（``min``/``max``），對水平文字等同精確值。
+
+    空字串（理論上不會發生，防禦性處理）回傳 None，呼叫端略過。
+    """
+    if not text:
+        return None
+    xs = [p[0] for p in box]
+    ys = [p[1] for p in box]
+    left, right = min(xs), max(xs)
+    top, bottom = min(ys), max(ys)
+    height = max(0.0, bottom - top)
+    width = max(0.0, right - left)
+    n = len(text)
+    char_w = width / n if n else 0.0
+
+    words: list[OcrWord] = []
+    for i, ch in enumerate(text):
+        words.append(
+            OcrWord(text=ch, x=left + i * char_w, y=top, w=char_w, h=height)
+        )
+    return OcrLine(text=text, words=words)
+
+
+def _recognize_sync(image: Image.Image) -> OcrResult:
+    import numpy as np
+
+    ocr = _get_engine()
+    arr = np.array(image.convert("RGB"))
+
+    with _ENGINE_LOCK:
+        raw_result, _elapse = ocr(arr)
+
+    lines: list[OcrLine] = []
+    if raw_result:
+        for box, text, _score in raw_result:
+            line = _line_to_ocr_line(box, text)
+            if line is not None:
+                lines.append(line)
+
+    # 依 word 的 y 座標由上到下排序，確保堆疊的多條通知順序穩定（RapidOCR
+    # 一般也是依閱讀順序回傳，這裡是保險，與 engine_windows.py 的做法一致）。
+    lines.sort(key=lambda l: (l.words[0].y if l.words else 0.0))
+    return OcrResult(lines=lines)
+
+
+async def recognize_async(image: Image.Image) -> OcrResult:
+    """對一張 PIL Image 執行 OCR（async，丟到 threadpool 執行避免卡住呼叫端
+    的 event loop——RapidOCR 推論是同步、CPU 密集的呼叫）。"""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, _recognize_sync, image)
+
+
+def recognize(image: Image.Image) -> OcrResult:
+    """同步介面（給 scripts/test_ocr_images.py、一般腳本使用）。"""
+    return _recognize_sync(image)

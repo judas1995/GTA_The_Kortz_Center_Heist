@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GTA 柯茲中心搶劫 調查輔助記錄工具</title>
+  <!-- ?v= 是一次性的快取破除：no-cache 標頭是後來才加的，之前
+       已經被瀏覽器快取住舊 js/css 的使用者，換上新版 exe 後光靠標頭救不回來
+       （舊的快取項目沒有標頭、不會重新驗證）。改了網址就一定會重新抓。 -->
+  <link rel="stylesheet" href="/style.css?v=1.2" />
+</head>
+<body>
+  <header class="topbar">
+    <h1 class="brand">柯茲中心搶劫 <span>調查輔助記錄工具</span></h1>
+    <nav class="tabs" id="tab-nav">
+      <button class="tab-btn active" data-tab="map">地圖</button>
+      <button class="tab-btn" data-tab="run">場次</button>
+      <button class="tab-btn" data-tab="stats">統計</button>
+      <button class="tab-btn" data-tab="settings">設定</button>
+      <button class="tab-btn" data-tab="io">匯出/匯入</button>
+    </nav>
+    <div class="conn-status" id="conn-status" title="WebSocket 連線狀態">
+      <span class="dot"></span><span class="label">連線中…</span>
+    </div>
+  </header>
+
+  <main id="tab-panels">
+    <section id="panel-map" class="panel active">
+      <div class="map-toolbar">
+        <div class="floor-switch">
+          <button class="floor-btn active" data-floor="B1F">B1F</button>
+          <button class="floor-btn" data-floor="2F">2F</button>
+        </div>
+        <label class="edit-toggle">
+          <input type="checkbox" id="map-edit-toggle" />
+          <span>編輯模式</span>
+        </label>
+        <button class="btn btn-secondary" id="vault-panel-btn">金庫 / 主目標池</button>
+        <div class="map-hint" id="map-hint"></div>
+      </div>
+      <div class="map-stage-wrap">
+        <div class="map-stage" id="map-stage">
+          <img id="map-image" class="map-image" src="/maps/B1F.png" alt="地圖" draggable="false" />
+          <div class="map-markers" id="map-markers"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-run" class="panel">
+      <div id="run-content"></div>
+    </section>
+
+    <section id="panel-stats" class="panel">
+      <div id="stats-content"></div>
+    </section>
+
+    <section id="panel-settings" class="panel">
+      <div id="settings-content"></div>
+    </section>
+
+    <section id="panel-io" class="panel">
+      <div id="io-content"></div>
+    </section>
+  </main>
+
+  <!-- 側欄：地圖點位編輯 / 金庫池 -->
+  <div class="sidebar-overlay" id="sidebar-overlay"></div>
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-head">
+      <h2 id="sidebar-title">編輯</h2>
+      <button class="btn-icon" id="sidebar-close">✕</button>
+    </div>
+    <div class="sidebar-body" id="sidebar-body"></div>
+  </aside>
+
+  <!-- 通用小型彈出表單（地圖新增點位用） -->
+  <div class="popover" id="map-popover"></div>
+
+  <!-- toast -->
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script src="/js/api.js?v=1.2"></script>
+  <script src="/js/state.js?v=1.2"></script>
+  <script src="/js/ui.js?v=1.2"></script>
+  <script src="/js/ws.js?v=1.2"></script>
+  <script src="/js/map.js?v=1.2"></script>
+  <script src="/js/runs.js?v=1.2"></script>
+  <script src="/js/stats.js?v=1.2"></script>
+  <script src="/js/settings.js?v=1.2"></script>
+  <script src="/js/io.js?v=1.2"></script>
+  <script src="/js/main.js?v=1.2"></script>
+</body>
+</html>

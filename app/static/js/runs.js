@@ -1,0 +1,791 @@
+// runs.js — 場次分頁：開場/結束、主目標與人數/備註欄位、偵察紀錄表格、
+// 背包最佳化建議卡片。
+(function (global) {
+  "use strict";
+
+  const { ui, state } = App;
+
+  // H6：原本每次 activeRun 更新（包含 OCR 進帳造成的 ws:sighting 事件）都會
+  // 把整個分頁 innerHTML 清空重建，備註/主目標欄位打字打到一半會被打斷、
+  // 手動新增表單跟背包建議結果也會被清掉。改成：同一個場次只在第一次
+  // （或場次切換時）整頁重建，之後只增量更新「統計數字」（主目標/人數/
+  // 備註輸入框、件數/總值標頭），其餘欄位在使用者沒有聚焦時才同步新值。
+  //
+  // 增補（第二輪需求 #2，第二輪 review H-1/H-2/M-1/M-2 修正）：偵察紀錄表格
+  // 本身也是「就地更新」——但第一版做法（各自的 upsert/replace 各管各的）
+  // 缺少一個統一的 DOM ↔ state reconcile，導致：
+  //   - WS 重連 / refreshActiveRun() 拿回新 sightings 陣列後，表格不會跟著
+  //     增刪列（H-1）；
+  //   - 統計頁刪掉同一場次的某筆紀錄後，場次頁留著操作即 404 的幽靈列（H-2）；
+  //   - 兩個並發的欄位編輯，較早送出、較晚回應的那次會 replaceWith 到一個
+  //     早就被換掉、detached 的舊 <tr> 上，靜默 no-op（M-1）；
+  //   - WS/OCR 進帳整列替換掉使用者正在輸入的那一列，打斷輸入（M-2）。
+  //
+  // 修法：唯一負責同步「表格 DOM ↔ state.activeRun.sightings」的地方是
+  // updateActiveRun() 呼叫的 reconcileSightingsTable()——以 uid 為 key 比對
+  // desired（state）與現有 DOM 列，插入缺的、移除多的、替換有差異的；含
+  // document.activeElement 的列跳過本次內容更新（延到下次 reconcile 或使用者
+  // blur 後）。其餘所有路徑（新增、刪除、編輯、OCR live 進帳）一律只需要
+  // 「改 state + emit("activeRun")」，表格本身完全交給這個 reconcile，不會
+  // 再有第二條各自為政的 DOM 更新路徑。
+  let renderedRunId = null;
+  let refs = null;
+
+  function init() {
+    state.on("activeRun", render);
+    state.on("sightingLive", handleSightingLive);
+  }
+
+  function render() {
+    const container = document.getElementById("run-content");
+    if (!state.activeRun) {
+      renderedRunId = null;
+      refs = null;
+      container.innerHTML = "";
+      container.appendChild(renderNoRun());
+      return;
+    }
+    if (state.activeRun.id !== renderedRunId) {
+      container.innerHTML = "";
+      refs = {};
+      container.appendChild(renderActiveRun(state.activeRun, refs));
+      renderedRunId = state.activeRun.id;
+    } else {
+      updateActiveRun(state.activeRun, refs);
+    }
+  }
+
+  function renderNoRun() {
+    return ui.el("div", { class: "card big-cta" }, [
+      ui.el("button", {
+        class: "btn btn-primary btn-big",
+        onclick: async (ev) => {
+          ev.target.disabled = true;
+          try {
+            await App.api.createRun({ players: 1, note: "" });
+            await state.refreshActiveRun();
+            ui.toast("已開新場次", "success");
+          } catch (e) {
+            if (e.status === 409) {
+              ui.toast("已有進行中的場次", "error");
+              await state.refreshActiveRun();
+            } else {
+              ui.toast("開場失敗：" + e.message, "error");
+            }
+          } finally {
+            ev.target.disabled = false;
+          }
+        },
+      }, ["開新場次"]),
+      ui.el("div", { class: "sub" }, ["目前沒有進行中的場次"]),
+    ]);
+  }
+
+  function saveRunField(field, value) {
+    App.api.updateRun(state.activeRun.id, { [field]: value })
+      .then(() => {
+        if (!state.activeRun) return;
+        state.activeRun[field] = value;
+        // H-3：這裡原本只改本地 state、不 emit，導致其他讀這個欄位的 UI
+        // （尤其是背包建議 widget 的人數輸入框——它不屬於這幾個欄位輸入框，
+        // 不會因為使用者打字而自己更新）永遠看不到「人數 N」被改掉這件事。
+        // 補上 emit 讓 updateActiveRun() 有機會把新值同步過去。
+        state.emit("activeRun", state.activeRun);
+      })
+      .catch((e) => ui.toast("儲存失敗：" + e.message, "error"));
+  }
+
+  function setValueIfNotFocused(input, value) {
+    if (document.activeElement === input) return; // 使用者正在打字，不要蓋掉
+    const str = String(value);
+    if (input.value !== str) input.value = str;
+  }
+
+  function statsText(run) {
+    return `已記錄 ${run.sighting_count || 0} 件，總值 $${ui.fmtMoney(run.total_value || 0)}`;
+  }
+
+  function renderActiveRun(run, out) {
+    const wrap = ui.el("div", {});
+
+    const headerStats = ui.el("div", { class: "text-dim" }, [statsText(run)]);
+    out.headerStats = headerStats;
+
+    // 標頭
+    wrap.appendChild(ui.el("div", { class: "card run-header" }, [
+      ui.el("div", {}, [
+        ui.el("div", {}, ["開始時間：" + ui.fmtTime(run.started_at)]),
+        headerStats,
+      ]),
+      ui.el("button", {
+        class: "btn btn-danger",
+        onclick: async () => {
+          const current = state.activeRun;
+          const priceEmpty = !current.primary_price;
+          if (priceEmpty) {
+            const ok = ui.confirmDialog("主目標金額尚未填寫，仍要結束嗎？未填將記為 0");
+            if (!ok) return;
+          }
+          try {
+            await App.api.endRun(current.id);
+            await state.refreshActiveRun();
+            ui.toast("場次已結束", "success");
+          } catch (e) {
+            ui.toast("結束場次失敗：" + e.message, "error");
+          }
+        },
+      }, ["結束場次"]),
+    ]));
+
+    // 主目標 / 人數 / 備註
+    const primaryNameInput = ui.el("input", { type: "text", value: run.primary_name || "" });
+    primaryNameInput.addEventListener("input", ui.debounce(() => saveRunField("primary_name", primaryNameInput.value), 500));
+    const primaryPriceInput = ui.el("input", { type: "number", value: run.primary_price || 0 });
+    primaryPriceInput.addEventListener("input", ui.debounce(() => saveRunField("primary_price", parseInt(primaryPriceInput.value, 10) || 0), 500));
+    const playersInput = ui.el("input", { type: "number", min: "1", value: run.players || 1 });
+    playersInput.addEventListener("input", ui.debounce(() => saveRunField("players", Math.max(1, parseInt(playersInput.value, 10) || 1)), 500));
+    const noteInput = ui.el("input", { type: "text", value: run.note || "" });
+    noteInput.addEventListener("input", ui.debounce(() => saveRunField("note", noteInput.value), 500));
+
+    out.primaryNameInput = primaryNameInput;
+    out.primaryPriceInput = primaryPriceInput;
+    out.playersInput = playersInput;
+    out.noteInput = noteInput;
+
+    wrap.appendChild(ui.el("div", { class: "card" }, [
+      ui.el("div", { class: "run-fields" }, [
+        ui.el("label", { class: "field" }, ["主目標名稱", primaryNameInput]),
+        ui.el("label", { class: "field" }, ["主目標金額", primaryPriceInput]),
+        ui.el("label", { class: "field" }, ["人數 N", playersInput]),
+        ui.el("label", { class: "field wide" }, ["備註", noteInput]),
+      ]),
+    ]));
+
+    // 偵察紀錄
+    wrap.appendChild(ui.el("h2", { class: "section-title" }, ["偵察紀錄"]));
+    wrap.appendChild(renderSightingsCard(run, out));
+
+    // 背包建議
+    wrap.appendChild(ui.el("h2", { class: "section-title" }, ["背包建議"]));
+    // H-3：live=true 表示這是「進行中場次」自己的 widget——人數輸入框要
+    // 隨 run.players 的最新值同步（見 updateActiveRun），且計算時的 fallback
+    // 一律讀當下的 state.activeRun.players（getter，而不是這裡的閉包快照）。
+    wrap.appendChild(renderOptimizerWidget(run.id, run.players || 1, { live: true, out }));
+
+    return wrap;
+  }
+
+  function updateActiveRun(run, out) {
+    if (!out) return;
+    out.headerStats.textContent = statsText(run);
+    setValueIfNotFocused(out.primaryNameInput, run.primary_name || "");
+    setValueIfNotFocused(out.primaryPriceInput, run.primary_price || 0);
+    setValueIfNotFocused(out.playersInput, run.players || 1);
+    setValueIfNotFocused(out.noteInput, run.note || "");
+    // H-3：背包建議 widget 的人數輸入框不屬於上面那組欄位，是獨立的
+    // what-if 輸入框，但使用者若還沒動過它，應該跟著 run.players 的最新值走
+    // （未聚焦才改，理由同上——避免蓋掉使用者正在打的 what-if 數字）。
+    if (out.optimizerPlayersInput) setValueIfNotFocused(out.optimizerPlayersInput, run.players || 1);
+
+    const count = run.sightings ? run.sightings.length : 0;
+    out.sightingsCount.textContent = `共 ${count} 筆`;
+
+    // H-1 / H-2（核心修法）：這是唯一負責同步「偵察紀錄表格 DOM ↔
+    // state.activeRun.sightings」的地方——每次 updateActiveRun 都重新
+    // reconcile 一次。涵蓋所有會走到這裡的路徑：WS 重連後的
+    // refreshActiveRun()、統計頁刪改同一場次的紀錄、OCR/手動即時進帳、
+    // 手動新增表單送出。表格本身不會再有第二條各自為政的 DOM 更新路徑，
+    // 幽靈列/缺列自然消失。
+    reconcileSightingsTable(out.tableWrap, run.sightings, makeSightingOpts());
+  }
+
+  // ---------------- 偵察紀錄表格（也給統計頁場次明細重用） ----------------
+
+  function secondaryItemOptions(selectedId) {
+    const opts = [ui.el("option", { value: "" }, ["（未指派）"])];
+    state.items.filter((it) => it.type === "secondary").forEach((it) => {
+      const o = ui.el("option", { value: String(it.id) }, [it.name]);
+      if (it.id === selectedId) o.setAttribute("selected", "selected");
+      opts.push(o);
+    });
+    return opts;
+  }
+
+  // 增補（第二輪 #1）：CP 值 = 該筆紀錄的 price ÷ 該展品 bag_pct（純前端算，
+  // 資料已經在 payload 裡）。未比對到展品或 bag_pct 是 0/null/undefined 一律
+  // 顯示「—」。
+  function sightingCpValue(s) {
+    if (!s.item_bag_pct) return null; // 涵蓋 null / undefined / 0
+    const cp = s.price / s.item_bag_pct;
+    return Number.isFinite(cp) ? cp : null;
+  }
+
+  function cpCellText(s) {
+    const cp = sightingCpValue(s);
+    // L-1：跟展品總表（stats.js）共用同一個格式化函式，不要兩邊各自一套。
+    return cp === null ? "—" : ui.fmtInt(cp);
+  }
+
+  // 增補（截圖佐證）：偵察紀錄表格的「佐證」欄——有截圖顯示小相機圖示
+  // （滑鼠移上去浮動預覽、點擊放大檢視），沒有（手動新增的紀錄、或設定
+  // 關閉截圖時的 OCR 紀錄）顯示淡色「—」，不顯示破圖。這個 <td> 是場次頁
+  // 與統計頁場次歷史明細共用（同一個 buildSightingRow），一次到位。
+  function buildShotCell(s) {
+    if (!s.has_shot) {
+      return ui.el("td", {}, [ui.el("span", { class: "text-dim" }, ["—"])]);
+    }
+    const src = App.api.sightingShotUrl(s.uid);
+    const btn = ui.el("button", {
+      class: "btn-icon shot-thumb",
+      title: "滑鼠移上預覽，點擊放大檢視截圖",
+      onclick: () => ui.openImageModal(src),
+    }, ["📷"]);
+    ui.attachShotHoverPreview(btn, src);
+    return ui.el("td", {}, [btn]);
+  }
+
+  // H-1/H-2/M-1/M-2 reconcile 用：判斷兩筆 sighting 資料是否「值得換掉這一
+  // 列」的關鍵欄位快照。存在 tr.dataset.sig 上，reconcile 時比對字串即可，
+  // 不必逐欄位比對。
+  // 增補（共用輪換池與位置推定）：納入 location_id / location_presumed /
+  // candidate_location_ids——位置解析可能在背景（其他 sighting 的異動）
+  // 觸發重算，這一列本身沒有被使用者直接編輯也要能反映新的位置狀態。
+  // REVIEW-4：再納入 location_source / location_conflict（M5/M6）。
+  function sightingSignature(s) {
+    return [
+      s.price, s.item_id, s.item_name, s.item_bag_pct, s.is_requested, s.recorded_at, s.has_shot,
+      s.location_id, s.location_presumed, s.location_source, s.location_conflict,
+      (s.candidate_location_ids || []).join(","),
+    ].join("|");
+  }
+
+  // ---------------- 位置：待指派／推定／確定 ----------------
+
+  // 增補（共用輪換池與位置推定）：待指派、推定都能用下拉手動改，下拉只列
+  // 這個展品自己的候選點位（candidate_location_ids，來自後端
+  // sighting_to_view），不是全部點位清單。
+  // REVIEW-4 M5：確定狀態也要能改，所以下拉一律出現，不再對「確定」特判
+  // 成純文字——用小鎖圖示 + 樣式（見 buildLocationCell）跟推定/待指派區隔。
+  function locationCandidateOptions(candidateIds, selectedId) {
+    const opts = [ui.el("option", { value: "" }, ["（待指派）"])];
+    (candidateIds || []).forEach((locId) => {
+      const loc = state.locationById(locId);
+      const label = loc ? `${loc.name}（${loc.floor}）` : `#${locId}`;
+      const o = ui.el("option", { value: String(locId) }, [label]);
+      if (locId === selectedId) o.setAttribute("selected", "selected");
+      opts.push(o);
+    });
+    return opts;
+  }
+
+  // 找「對調」的另一筆紀錄——位置不同，且雙方都能佔到對方目前的位置
+  // （互相在對方的候選清單裡）。典型情境：A1/B1 共用同一組候選池，兩件都
+  // 被推定分配，彼此的候選清單完全相同，一定互相符合。
+  // REVIEW-4 M5：不再要求雙方都是「推定」——確定的位置也該能透過對調鈕
+  // 重新指派（跟直接用下拉改一樣，都是使用者明確意志），只要位置合法、
+  // 互相在對方候選清單裡就能對調。
+  function findSwapPartner(sighting, sightings) {
+    if (sighting.location_id == null) return null;
+    return (sightings || []).find((other) => (
+      other.uid !== sighting.uid
+      && other.location_id != null
+      && other.location_id !== sighting.location_id
+      && (other.candidate_location_ids || []).includes(sighting.location_id)
+      && (sighting.candidate_location_ids || []).includes(other.location_id)
+    )) || null;
+  }
+
+  // REVIEW-4 H3 (b)：對調兩筆位置改用單一原子端點（POST
+  // /api/sightings/{uid}/swap-location），同一個交易內完成——舊做法是連續
+  // 兩次 PUT，第一次成功、第二次失敗（網路中斷/關頁面/500）會留下兩筆
+  // 指向同一個位置、卻都符合各自「鎖定」定義的壞狀態，沒有機制事後修正。
+  async function swapPresumedLocations(a, b) {
+    const result = await App.api.swapSightingLocation(a.uid, b.uid);
+    return [result.a, result.b];
+  }
+
+  // 位置徽章：確定（🔒，manual 來源額外標「使用者指派」；derived 來源標
+  // 「自動判定」）／推定（? 虛線）／衝突（⚠ 位置衝突，M6 獨立於
+  // needs_review）／待指派。
+  function locationStatusBadge(s) {
+    if (s.location_conflict) {
+      return ui.el("span", {
+        class: "badge badge-pending", style: "color:#e05252;",
+        title: "這個輪換池目前的候選展品/點位數量兜不起來（例如同池被 OCR 記到超過候選點位數的展品），本筆位置暫時留空，需要人工複核。",
+      }, ["⚠ 位置衝突"]);
+    }
+    if (s.location_id == null) {
+      return ui.el("span", { class: "badge badge-pending" }, ["待指派"]);
+    }
+    if (s.location_presumed) {
+      return ui.el("span", {
+        class: "badge badge-pending", style: "color:#e8b73b;",
+        title: "位置為推定，可能與另一點位對調——共用輪換池數量剛好打平時的自動分配，僅供參考",
+      }, ["? 推定"]);
+    }
+    const isManual = s.location_source === "manual";
+    return ui.el("span", {
+      class: "badge badge-good",
+      title: isManual ? "使用者手動指派/對調的結果" : "系統自動判定（唯一候選或排除法），可重新指派",
+    }, [isManual ? "🔒 確定" : "✓ 確定"]);
+  }
+
+  // 位置欄：一律顯示候選下拉（M5：確定的位置也能重新指派）＋狀態徽章＋
+  // （若找得到合法對象）對調鈕。沒有展品或候選池是空的才退化成淡色「—」。
+  function buildLocationCell(s, opts, replaceRow) {
+    const candidates = s.candidate_location_ids || [];
+    if (!s.item_id || candidates.length === 0) {
+      return ui.el("td", {}, [ui.el("span", { class: "text-dim" }, ["—"])]);
+    }
+
+    const select = ui.el("select", {}, locationCandidateOptions(candidates, s.location_id));
+    select.addEventListener("change", async () => {
+      const val = select.value ? parseInt(select.value, 10) : null;
+      try {
+        const updated = await App.api.updateSighting(s.uid, { location_id: val });
+        replaceRow(updated);
+      } catch (e) {
+        // H3 (a)：這裡最常見的失敗原因是該位置本場次已被別筆佔用（409），
+        // 後端訊息已經指出是哪一筆，直接顯示給使用者看。
+        ui.toast("指派位置失敗：" + e.message, "error");
+        select.value = s.location_id ? String(s.location_id) : "";
+      }
+    });
+
+    const children = [select, locationStatusBadge(s)];
+    const allSightings = (opts.getSightings && opts.getSightings()) || [];
+    const partner = findSwapPartner(s, allSightings);
+    if (partner) {
+      const swapBtn = ui.el("button", {
+        class: "btn-icon",
+        title: "與「" + (partner.item_name || partner.raw_text || "另一筆") + "」對調位置",
+        onclick: async () => {
+          swapBtn.disabled = true;
+          try {
+            const [updatedThis, updatedPartner] = await swapPresumedLocations(s, partner);
+            replaceRow(updatedThis);
+            opts.onRowUpdated && opts.onRowUpdated(updatedPartner);
+          } catch (e) {
+            ui.toast("對調失敗：" + e.message, "error");
+            swapBtn.disabled = false;
+          }
+        },
+      }, ["⇄"]);
+      children.push(swapBtn);
+    }
+    return ui.el("td", { class: "location-cell" }, children);
+  }
+
+  function buildSightingsTable(sightings, opts) {
+    opts = opts || {};
+    const table = ui.el("table", {}, [
+      ui.el("thead", {}, [
+        ui.el("tr", {}, ["時間", "點位", "展品", "價格", "占比", "CP值", "指定", "佐證", "來源", ""].map((h) => ui.el("th", {}, [h]))),
+      ]),
+    ]);
+    const tbody = ui.el("tbody", {});
+    (sightings || []).slice().reverse().forEach((s) => {
+      tbody.appendChild(buildSightingRow(s, opts, tbody));
+    });
+    table.appendChild(tbody);
+    return table;
+  }
+
+  // 增補（第二輪 review H-1/H-2/M-1/M-2）：共用 reconcile。以 uid 為 key
+  // 比對 desired（state 目前活著的 sightings，新到舊排序）跟 DOM 現有的
+  // <tr data-uid> 集合：
+  //  - state 有、DOM 沒有 → 插入這一列；
+  //  - DOM 有、state 沒有 → 移除（這正是 H-1/H-2 的幽靈列成因——資料已經
+  //    不在了，就算這列剛好被使用者聚焦中也照樣移除，留著只會讓使用者對一
+  //    筆早就 404 的紀錄操作，比丟失一個反正也救不回來的編輯更糟）；
+  //  - 兩邊都有但關鍵欄位（price/item_id/item_name/item_bag_pct/
+  //    is_requested/recorded_at）不同 → 就地替換這一列——除非使用者正在
+  //    這一列輸入（M-2：跳過，留到下次 reconcile 或使用者 blur 後自然同步，
+  //    不打斷正在打的字）；
+  //  - 同時把 DOM 順序調整成跟 desired 一致（只搬移既有節點、不重建，
+  //    不影響其他列的輸入焦點/游標位置）。
+  function reconcileSightingsTable(tableWrap, sightings, opts) {
+    if (!tableWrap) return;
+    const tbody = tableWrap.querySelector("tbody");
+    if (!tbody) return;
+    opts = opts || {};
+
+    const ordered = (sightings || []).slice().reverse();
+    const byUid = new Map(ordered.map((s) => [s.uid, s]));
+
+    Array.from(tbody.querySelectorAll("tr[data-uid]")).forEach((tr) => {
+      if (!byUid.has(tr.dataset.uid)) tr.remove();
+    });
+
+    ordered.forEach((s, i) => {
+      let tr = tbody.querySelector(`tr[data-uid="${CSS.escape(s.uid)}"]`);
+      if (!tr) {
+        tr = buildSightingRow(s, opts, tbody);
+      } else if (!tr.contains(document.activeElement)) {
+        if (tr.dataset.sig !== sightingSignature(s)) {
+          const newTr = buildSightingRow(s, opts, tbody);
+          tr.replaceWith(newTr);
+          tr = newTr;
+        }
+      }
+      if (tr.contains(document.activeElement)) return; // M-2：聚焦中的列連位置都不動
+      const refNode = tbody.children[i];
+      if (refNode !== tr) tbody.insertBefore(tr, refNode || null);
+    });
+  }
+
+  function buildSightingRow(s, opts, ownerTbody) {
+    opts = opts || {};
+    let tr; // 下面組好後賦值；事件處理常式只在使用者互動後才會呼叫，屆時已賦值
+
+    function replaceRow(updated) {
+      const newTr = buildSightingRow(updated, opts, ownerTbody);
+      if (tr.isConnected) {
+        tr.replaceWith(newTr);
+      } else if (ownerTbody) {
+        // M-1：同一列並發編輯（例如改完價格緊接著勾指定）——較早送出、
+        // 較晚回應的那次呼叫，閉包裡的 tr 這時可能已經被較晚送出、較早回應
+        // 的那次呼叫換掉、從文件中 detach 了。對一個已經 detached 的節點呼叫
+        // replaceWith 是靜默 no-op，較新那次的更新就會憑空消失。改成：找不到
+        // 舊 tr 還在文件裡時，改以 uid 在目前 DOM（同一個 tbody 內，不查整個
+        // document——場次頁跟統計頁展開明細可能同時存在兩份同 uid 的表格）
+        // 重新定位；連 uid 都找不到（列已被刪除）就放棄，不要憑空插回一列
+        // 已經不存在的資料。
+        const current = ownerTbody.querySelector(`tr[data-uid="${CSS.escape(updated.uid)}"]`);
+        if (current) {
+          current.replaceWith(newTr);
+        } else {
+          return;
+        }
+      } else {
+        return;
+      }
+      tr = newTr;
+      opts.onRowUpdated && opts.onRowUpdated(updated);
+    }
+
+    const itemSelect = ui.el("select", {}, secondaryItemOptions(s.item_id));
+    itemSelect.addEventListener("change", async () => {
+      const val = itemSelect.value ? parseInt(itemSelect.value, 10) : null;
+      try {
+        const updated = await App.api.updateSighting(s.uid, { item_id: val });
+        replaceRow(updated);
+      } catch (e) {
+        ui.toast("指派展品失敗：" + e.message, "error");
+        itemSelect.value = s.item_id ? String(s.item_id) : "";
+      }
+    });
+
+    const priceInput = ui.el("input", { type: "number", value: s.price });
+    priceInput.addEventListener("change", ui.debounce(async () => {
+      try {
+        const updated = await App.api.updateSighting(s.uid, { price: parseInt(priceInput.value, 10) || 0 });
+        replaceRow(updated);
+      } catch (e) {
+        ui.toast("更新價格失敗：" + e.message, "error");
+      }
+    }, 400));
+
+    const requestedCheckbox = ui.el("input", { type: "checkbox" });
+    requestedCheckbox.checked = !!s.is_requested;
+    requestedCheckbox.addEventListener("change", async () => {
+      try {
+        const updated = await App.api.updateSighting(s.uid, { is_requested: requestedCheckbox.checked });
+        replaceRow(updated);
+      } catch (e) {
+        ui.toast("更新指定狀態失敗：" + e.message, "error");
+        requestedCheckbox.checked = !!s.is_requested;
+      }
+    });
+
+    const deleteBtn = ui.el("button", {
+      class: "btn-icon", title: "刪除紀錄",
+      onclick: async () => {
+        // 偵察紀錄刪除不需確認：OCR 誤記是日常操作，逐筆確認太干擾。
+        // （場次/展品/點位層級的刪除仍保留確認。）
+        // M-4：先鎖住按鈕再送出請求——避免使用者在 API 回應之前
+        // 又點了一次，送出第二個 DELETE（該筆已經被刪，第二次會拿到 404
+        // 錯誤 toast）。
+        deleteBtn.disabled = true;
+        try {
+          await App.api.deleteSighting(s.uid);
+          // 增補 #2：就地淡出＋移除這一個 <tr>，不重繪整張表。
+          tr.classList.add("row-fade-out");
+          setTimeout(() => {
+            tr.remove();
+            opts.onRowDeleted && opts.onRowDeleted(s);
+          }, 220);
+        } catch (e) {
+          ui.toast("刪除失敗：" + e.message, "error");
+          deleteBtn.disabled = false;
+        }
+      },
+    }, ["🗑"]);
+
+    // H7 (a)：raw_text 現在一律保留（就算命中了也存原始 OCR 文字），
+    // 讓錯配可以回溯；needs_review 額外標「待確認」提醒使用者複核這筆
+    // 紀錄——REVIEW-4 M6：needs_review 現在有三種可能理由（模糊比對信心度
+    // 低、價格為 0、M2 手動指派的位置後來不再是候選點位之一），文案不再
+    // 固定寫死「低信心度自動比對」（對價格 0 或位置失效的紀錄講這句話是
+    // 誤導）；位置衝突改用獨立的 location_conflict 徽章（見 buildLocationCell
+    // 的 locationStatusBadge），不會再跟這裡的 needs_review 混在一起。
+    const nameCellChildren = [itemSelect];
+    if (s.raw_text) {
+      nameCellChildren.push(
+        ui.el("div", { class: "text-dim", style: "font-size:11px;" }, ["原文：" + s.raw_text])
+      );
+    }
+    if (s.needs_review) {
+      let reason = "低信心度自動比對";
+      if (s.price <= 0) reason = "價格為 0，可能 OCR 沒讀到";
+      else if (s.item_id && s.location_id == null && (s.candidate_location_ids || []).length) reason = "手動指派的位置已不在候選池內，已清除";
+      nameCellChildren.push(
+        ui.el("div", { class: "badge", style: "font-size:11px; color:#e8b73b;" }, [`⚠ 待確認（${reason}）`])
+      );
+    }
+    const nameCell = ui.el("div", {}, nameCellChildren);
+
+    tr = ui.el("tr", { "data-uid": s.uid }, [
+      ui.el("td", {}, [ui.fmtTime(s.recorded_at)]),
+      buildLocationCell(s, opts, replaceRow),
+      ui.el("td", {}, [nameCell]),
+      ui.el("td", {}, [priceInput]),
+      ui.el("td", {}, [s.item_bag_pct !== null && s.item_bag_pct !== undefined ? s.item_bag_pct + "%" : "-"]),
+      ui.el("td", { class: "mono" }, [cpCellText(s)]),
+      ui.el("td", {}, [requestedCheckbox]),
+      buildShotCell(s),
+      ui.el("td", {}, [ui.el("span", { class: "badge" + (s.source === "ocr" ? " badge-good" : "") }, [s.source === "ocr" ? "OCR" : "手動"])]),
+      ui.el("td", {}, [deleteBtn]),
+    ]);
+    tr.dataset.sig = sightingSignature(s);
+    if (s.is_requested) tr.style.background = "rgba(232,183,59,.06)";
+    return tr;
+  }
+
+  // 增補 #2：偵察紀錄的「刪除／編輯」在場次頁（進行中場次）都只需要同步
+  // state.activeRun 的彙總數字（件數/總值），再靠既有的 "activeRun" 事件
+  // 讓標頭文字、地圖標記、表格本身（reconcileSightingsTable）等其他監聽者
+  // 自然跟上——完全不必重新整個 GET 一次 /api/runs/{id}。
+  function makeSightingOpts() {
+    return {
+      // 增補（共用輪換池與位置推定）：找對調夥伴要看「同一場次目前所有
+      // sighting」，不是只看這一列自己——場次頁的資料來源就是
+      // state.activeRun.sightings。
+      getSightings: () => (state.activeRun && state.activeRun.sightings) || [],
+      onRowDeleted: (deleted) => {
+        if (!state.activeRun || !state.activeRun.sightings) return;
+        state.activeRun.sightings = state.activeRun.sightings.filter((x) => x.uid !== deleted.uid);
+        state.activeRun.sighting_count = state.activeRun.sightings.length;
+        state.activeRun.total_value = state.activeRun.sightings.reduce((sum, x) => sum + (x.price || 0), 0);
+        state.emit("activeRun", state.activeRun);
+      },
+      onRowUpdated: (updated) => {
+        if (!state.activeRun || !state.activeRun.sightings) return;
+        const idx = state.activeRun.sightings.findIndex((x) => x.uid === updated.uid);
+        if (idx >= 0) state.activeRun.sightings[idx] = updated;
+        state.activeRun.total_value = state.activeRun.sightings.reduce((sum, x) => sum + (x.price || 0), 0);
+        state.emit("activeRun", state.activeRun);
+      },
+    };
+  }
+
+  function renderSightingsCard(run, out) {
+    const card = ui.el("div", { class: "card" });
+    const countSpan = ui.el("span", { class: "text-dim" }, [`共 ${run.sightings ? run.sightings.length : 0} 筆`]);
+    const toolbar = ui.el("div", { class: "sightings-toolbar" }, [
+      countSpan,
+      ui.el("button", { class: "btn btn-secondary", onclick: () => toggleAddForm(card, run, out) }, ["手動新增"]),
+    ]);
+    card.appendChild(toolbar);
+
+    const addFormBox = ui.el("div", { id: "manual-add-box" });
+    card.appendChild(addFormBox);
+
+    const tableWrap = ui.el("div", { class: "table-wrap" }, [
+      buildSightingsTable(run.sightings, makeSightingOpts()),
+    ]);
+    card.appendChild(tableWrap);
+
+    if (out) {
+      out.sightingsCount = countSpan;
+      out.tableWrap = tableWrap;
+      out.addFormBox = addFormBox;
+    }
+    return card;
+  }
+
+  function toggleAddForm(card, run, out) {
+    const box = card.querySelector("#manual-add-box");
+    if (box.childElementCount) { box.innerHTML = ""; return; }
+    box.innerHTML = "";
+
+    const select = ui.el("select", {}, secondaryItemOptions(null));
+    const rawInput = ui.el("input", { type: "text", placeholder: "或填入原文（未比對到展品時）" });
+    const priceInput = ui.el("input", { type: "number", placeholder: "價格", value: "0" });
+    const requestedCb = ui.el("input", { type: "checkbox" });
+
+    box.appendChild(ui.el("div", { class: "popover", style: "position:static; display:block; margin-bottom:10px;" }, [
+      ui.el("h3", {}, ["手動新增偵察紀錄"]),
+      ui.el("div", { class: "row" }, [ui.el("label", { class: "field", style: "flex:1;" }, ["選擇展品", select])]),
+      ui.el("div", { class: "row" }, [ui.el("label", { class: "field", style: "flex:1;" }, ["原文（若未選展品）", rawInput])]),
+      ui.el("div", { class: "row" }, [
+        ui.el("label", { class: "field" }, ["價格", priceInput]),
+        ui.el("label", { class: "field" }, ["買家指定", requestedCb]),
+      ]),
+      ui.el("div", { class: "actions" }, [
+        ui.el("button", { class: "btn", onclick: () => { box.innerHTML = ""; } }, ["取消"]),
+        ui.el("button", {
+          class: "btn btn-primary",
+          onclick: async () => {
+            try {
+              const created = await App.api.createSighting({
+                run_id: run.id,
+                item_id: select.value ? parseInt(select.value, 10) : null,
+                raw_text: rawInput.value.trim(),
+                price: parseInt(priceInput.value, 10) || 0,
+                is_requested: requestedCb.checked,
+              });
+              // 增補 #2（H-1/H-2 修過後簡化）：只需要改 state + emit，表格本身
+              // 交給 updateActiveRun() 的 reconcileSightingsTable 插入這一列，
+              // 不必再自己額外呼叫一次 upsert——避免兩條路徑同時動同一列。
+              if (state.activeRun) {
+                state.activeRun.sightings = state.activeRun.sightings || [];
+                state.activeRun.sightings.push(created);
+                state.activeRun.sighting_count = state.activeRun.sightings.length;
+                state.activeRun.total_value = state.activeRun.sightings.reduce((sum, x) => sum + (x.price || 0), 0);
+                state.emit("activeRun", state.activeRun);
+              }
+              box.innerHTML = "";
+              ui.toast("已新增紀錄", "success");
+            } catch (e) {
+              ui.toast("新增失敗：" + e.message, "error");
+            }
+          },
+        }, ["新增"]),
+      ]),
+    ]));
+  }
+
+  function flashRow(sighting) {
+    // L9：uid 是 UUID，理論上不含特殊字元，但直接字串內插進 CSS selector
+    // 仍是壞習慣（若 uid 含引號會讓 selector 語法錯誤甚至可被利用）；
+    // 用 CSS.escape 讓它一律是安全的 attribute selector 值。
+    const tr = document.querySelector(`tr[data-uid="${CSS.escape(sighting.uid)}"]`);
+    if (!tr) return;
+    tr.classList.remove("flash-row");
+    void tr.offsetWidth; // 強制 reflow 讓動畫可以重新觸發
+    tr.classList.add("flash-row");
+  }
+
+  // 增補 #2（H-1/H-2 修過後簡化）：state.js 的 ws:sighting handler 一定是
+  // 先 emit "activeRun"、再 emit "sightingLive"（見 state.js）。也就是說
+  // 這筆資料的插入/更新，在 handleSightingLive 執行的當下，已經透過稍早那次
+  // "activeRun" 事件觸發的 updateActiveRun() → reconcileSightingsTable()
+  // 處理完了——這裡只需要補一個 flash 動畫，提醒使用者「這筆剛剛有異動」。
+  function handleSightingLive(sighting) {
+    if (!refs || !refs.tableWrap || !state.activeRun) return;
+    if (sighting.run_id !== state.activeRun.id) return;
+    flashRow(sighting);
+  }
+
+  // ---------------- 背包最佳化 ----------------
+
+  // 增補（第二輪 #3，第二輪 review H-3 修正）：抽成共用元件，場次頁（進行中
+  // 場次）跟統計頁的場次歷史展開明細都用同一份 UI——多一個「人數」輸入框，
+  // 預設帶入該場次記錄的人數，但計算時一律用使用者目前選的值（what-if，
+  // 呼叫 GET /api/optimizer/{id}?players=N，不改動 run 本身）。
+  //
+  // opts.live=true：這個 widget 屬於「目前進行中場次」（runs.js 呼叫）——
+  //   人數輸入框會隨 run.players 的最新值同步（見 updateActiveRun 呼叫
+  //   setValueIfNotFocused(out.optimizerPlayersInput, ...)），且按下「計算」
+  //   時若輸入框內容解析失敗，一律 fallback 到「當下」的 state.activeRun.players
+  //   （getter，不是 renderActiveRun 當初渲染時的閉包快照——不然人數 N 改
+  //   2→4 之後，widget 仍然會送出舊的 players=2）。
+  // opts.live 未提供（統計頁歷史場次）：人數輸入框固定以該場次記錄的
+  //   defaultPlayers 為準，不會因為別的場次（甚至剛好是目前進行中場次）
+  //   而變動——歷史場次的 what-if 就是要能自由假設跟當初不同的人數。
+  // opts.out：live widget 額外把 playersInput 存進 out.optimizerPlayersInput，
+  //   讓 updateActiveRun() 能同步它。
+  function renderOptimizerWidget(runId, defaultPlayers, opts) {
+    opts = opts || {};
+    const live = !!opts.live;
+    const card = ui.el("div", { class: "card" });
+    const playersInput = ui.el("input", {
+      type: "number", min: "1", max: "8", value: defaultPlayers || 1, style: "width:70px;",
+    });
+    // L-2：原本固定用 id="optimizer-result"——場次頁的進行中場次 widget 跟
+    // 統計頁展開的歷史場次 widget 可能同時存在於 DOM（分頁只是 display:none
+    // 切換，不是真的移除），兩個一樣的 id 是重複 id。改用 class。
+    const resultBox = ui.el("div", { class: "optimizer-result" });
+    card.appendChild(ui.el("div", { class: "optimizer-toolbar" }, [
+      ui.el("label", { class: "field-inline" }, ["人數", playersInput]),
+      ui.el("button", {
+        class: "btn btn-primary",
+        onclick: async (ev) => {
+          ev.target.disabled = true;
+          resultBox.innerHTML = "計算中…";
+          try {
+            const liveDefault = live && state.activeRun ? (state.activeRun.players || 1) : (defaultPlayers || 1);
+            const players = Math.max(1, Math.min(8, parseInt(playersInput.value, 10) || liveDefault));
+            const result = await App.api.optimize(runId, players);
+            renderOptimizerResult(resultBox, result, players);
+          } catch (e) {
+            resultBox.innerHTML = "";
+            ui.toast("計算失敗：" + e.message, "error");
+          } finally {
+            ev.target.disabled = false;
+          }
+        },
+      }, ["計算"]),
+    ]));
+    card.appendChild(resultBox);
+    if (live && opts.out) opts.out.optimizerPlayersInput = playersInput;
+    return card;
+  }
+
+  function renderOptimizerResult(box, result, players) {
+    box.innerHTML = "";
+    box.appendChild(ui.el("div", { style: "margin-top:10px;" }, [
+      "總價：", ui.el("span", { class: "text-gold" }, ["$" + ui.fmtMoney(result.total_value)]),
+    ]));
+
+    // L4：背包最佳化本質上是近似解（NP-hard 裝箱問題的啟發式），一律標註
+    // 清楚，避免使用者誤以為是嚴格數學最優解。
+    box.appendChild(ui.el("div", { class: "text-dim", style: "font-size:11px; margin-top:2px;" }, [
+      "⚠ " + (result.note || "近似解，僅供參考。"),
+    ]));
+
+    const bagsWrap = ui.el("div", { class: "optimizer-bags" });
+    for (let i = 0; i < players; i++) {
+      const itemsInBag = result.selected.filter((sel) => sel.bag === i);
+      const used = result.capacity_used_per_bag[i] || 0;
+      const list = ui.el("ul", {}, itemsInBag.map((sel) => ui.el("li", {}, [
+        `${sel.item.name}　$${ui.fmtMoney(sel.item.price)}（${sel.item.bag_pct}%）` + (sel.item.is_requested ? " 🟡" : ""),
+      ])));
+      bagsWrap.appendChild(ui.el("div", { class: "bag-card" }, [
+        ui.el("h4", {}, [`背包 ${i + 1}`]),
+        list,
+        ui.el("div", { class: "capacity-bar" }, [ui.el("div", { style: `width:${Math.min(100, used)}%;` })]),
+        ui.el("div", { class: "text-dim", style: "font-size:11px; margin-top:2px;" }, [`容量使用率：${ui.fmtNum(used, 1)}%`]),
+      ]));
+    }
+    box.appendChild(bagsWrap);
+
+    if (result.requested_unfit && result.requested_unfit.length) {
+      box.appendChild(ui.el("div", { class: "warn-box" }, [
+        "⚠ 指定貨物裝不下：" + result.requested_unfit.map((it) => it.name).join("、"),
+      ]));
+    }
+    if (result.skipped && result.skipped.length) {
+      box.appendChild(ui.el("div", { class: "text-dim", style: "font-size:12px; margin-top:8px;" }, [
+        `未選入（容量不足或非最佳解）：${result.skipped.map((it) => it.name).join("、")}`,
+      ]));
+    }
+  }
+
+  global.App = global.App || {};
+  App.runs = {
+    init, buildSightingsTable, makeSightingOpts, renderOptimizerWidget, reconcileSightingsTable,
+    findSwapPartner, swapPresumedLocations,
+  };
+})(window);

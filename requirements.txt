@@ -1,0 +1,27 @@
+fastapi>=0.104,<1.0
+uvicorn[standard]>=0.24,<1.0
+pydantic>=2.0,<3.0
+python-multipart>=0.0.6
+pytest>=7.4
+httpx>=0.24
+websockets>=11.0
+mss>=9.0
+pillow>=10.0
+# 增補（更換 OCR 主引擎）：RapidOCR（onnxruntime + PaddleOCR 中文模型），
+# 不需要語言包，對放大輸出的低解析度畫面辨識效果優於 Windows OCR
+# （見 SPEC.md 檔尾「增補（更換 OCR 引擎）」的實測數據）。跨平台套件，
+# 不加 sys_platform 限制（雖然本專案目前只打包 Windows exe）。
+#
+# 打包體積提醒：rapidocr-onnxruntime 宣告相依 opencv-python（含 GUI/highgui，
+# cv2.pyd 實測近 90MB，是打包後最大的單一檔案），但這裡只用 cv2 做靜態影像
+# 前處理，完全用不到 GUI。若要把 exe 壓得更小，建置用的 venv 建議改裝
+# opencv-python-headless（同樣提供 cv2 這個 import 名稱，drop-in 相容，
+# 不需要改任何程式碼）取代 opencv-python——見 build.spec 開頭註解。
+rapidocr-onnxruntime==1.4.4
+# 簡體轉繁體：RapidOCR 用簡體中文模型，OCR 原文可能整段是簡體字，
+# app/services.py 的 normalize_text 用這個做簡繁正規化，模糊比對才能跨簡繁
+# 命中使用者輸入的繁體展品清單。純 Python + 內建簡繁對照表（無編譯依賴，
+# 安裝後 <1MB），比 OpenCC（需要編譯好的原生擴充套件）對 PyInstaller 打包
+# 更友善。
+zhconv>=1.4.3
+winsdk>=1.0.0b10; sys_platform == "win32"

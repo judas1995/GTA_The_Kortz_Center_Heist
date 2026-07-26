@@ -1,0 +1,17 @@
+# 執行期資料（使用者的紀錄與設定，不進版控）
+data/
+
+# 打包產物
+dist/
+build/
+*.spec.bak
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 編輯器/系統
+.DS_Store
+Thumbs.db

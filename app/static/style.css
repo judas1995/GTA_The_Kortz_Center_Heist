@@ -1,0 +1,467 @@
+:root {
+  --bg: #14161c;
+  --bg-alt: #1b1e26;
+  --panel: #20242e;
+  --panel-alt: #262b37;
+  --border: #343a48;
+  --text: #e7e9ee;
+  --text-dim: #9aa1b1;
+  --accent: #4da3ff;
+  --accent-dim: #2c6cb0;
+  --gold: #e8b73b;
+  --good: #43b581;
+  --bad: #e05561;
+  --warn: #f0a020;
+  --radius: 8px;
+  --shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Microsoft JhengHei", "PingFang TC", "Segoe UI", sans-serif;
+  font-size: 14px;
+  min-width: 1280px;
+}
+
+button, input, select, textarea {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+a { color: var(--accent); }
+
+/* ---------------- topbar ---------------- */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  padding: 10px 20px;
+  background: var(--bg-alt);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 50;
+}
+
+.brand {
+  font-size: 16px;
+  margin: 0;
+  white-space: nowrap;
+  color: var(--text);
+}
+.brand span { color: var(--text-dim); font-weight: normal; font-size: 13px; margin-left: 6px; }
+
+.tabs { display: flex; gap: 6px; flex: 1; }
+
+.tab-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-dim);
+  padding: 8px 16px;
+  border-radius: var(--radius);
+  cursor: pointer;
+  transition: all .12s ease;
+}
+.tab-btn:hover { background: var(--panel-alt); color: var(--text); }
+.tab-btn.active { background: var(--accent-dim); color: #fff; border-color: var(--accent); }
+
+.conn-status { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-dim); }
+.conn-status .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); display: inline-block; }
+.conn-status.online .dot { background: var(--good); }
+
+/* ---------------- panels ---------------- */
+
+main { padding: 18px 20px 60px; }
+.panel { display: none; }
+.panel.active { display: block; }
+
+h2.section-title { font-size: 15px; color: var(--text-dim); margin: 22px 0 10px; letter-spacing: .5px; }
+h2.section-title:first-child { margin-top: 0; }
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  margin-bottom: 16px;
+}
+
+.btn {
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 7px 14px;
+  border-radius: var(--radius);
+  cursor: pointer;
+  transition: all .12s ease;
+}
+.btn:hover { border-color: var(--accent); color: #fff; }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn-primary { background: var(--accent-dim); border-color: var(--accent); color: #fff; }
+.btn-primary:hover { background: var(--accent); }
+.btn-danger { border-color: var(--bad); color: var(--bad); }
+.btn-danger:hover { background: var(--bad); color: #fff; }
+.btn-secondary { background: var(--panel-alt); }
+.btn-big { padding: 16px 32px; font-size: 16px; border-radius: 10px; }
+.btn-icon { background: transparent; border: none; color: var(--text-dim); font-size: 16px; cursor: pointer; padding: 4px 8px; }
+.btn-icon:hover { color: var(--text); }
+
+input[type=text], input[type=number], input[type=search], select, textarea {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 6px 10px;
+  border-radius: 6px;
+  outline: none;
+}
+input[type=text]:focus, input[type=number]:focus, select:focus, textarea:focus { border-color: var(--accent); }
+label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-dim); }
+
+table { border-collapse: collapse; width: 100%; }
+table th, table td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+table th { color: var(--text-dim); font-weight: 600; font-size: 12px; cursor: pointer; user-select: none; white-space: nowrap; }
+table th:hover { color: var(--text); }
+table th.sort-active { color: var(--accent); }
+table tbody tr:hover { background: var(--panel-alt); }
+.table-wrap { overflow-x: auto; }
+
+.badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; background: var(--panel-alt); border: 1px solid var(--border); color: var(--text-dim); }
+.badge-gold { background: rgba(232, 183, 59, .18); border-color: var(--gold); color: var(--gold); }
+.badge-good { border-color: var(--good); color: var(--good); }
+
+.flash-row { animation: flashRow 1.6s ease-out; }
+@keyframes flashRow {
+  0% { background: rgba(77, 163, 255, .35); }
+  100% { background: transparent; }
+}
+
+/* 增補（第二輪 #2）：刪除紀錄時只淡出這一列，取代整段容器重繪。
+   M-4：淡出期間加 pointer-events:none——原本淡出的 220ms 動畫期間這一列的
+   刪除鈕仍可點擊，配合 JS 端的 in-flight 鎖是雙重防線，避免任何殘留的
+   互動路徑（例如鍵盤操作觸發 click）造成 double-delete。 */
+.row-fade-out { transition: opacity .2s ease, transform .2s ease; opacity: 0; transform: scaleY(0.85); pointer-events: none; }
+
+/* 增補（第二輪 #3）：背包建議 what-if 人數選擇器（場次頁 + 統計頁場次歷史共用）。 */
+.optimizer-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+.field-inline { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-dim); }
+.field-inline input { width: 70px; }
+
+/* ---------------- map ---------------- */
+
+.map-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.floor-switch { display: flex; gap: 4px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 3px; }
+.floor-btn { background: transparent; border: none; color: var(--text-dim); padding: 6px 18px; border-radius: 6px; cursor: pointer; }
+.floor-btn.active { background: var(--accent-dim); color: #fff; }
+
+.edit-toggle { display: flex; align-items: center; gap: 6px; cursor: pointer; color: var(--text-dim); }
+.edit-toggle input { accent-color: var(--accent); }
+
+.map-hint { color: var(--warn); font-size: 12px; }
+
+.map-stage-wrap {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: auto;
+  background: #0b0c10;
+  max-height: 78vh;
+}
+
+.map-stage {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+}
+.map-stage.edit-mode { cursor: crosshair; }
+
+.map-image { display: block; max-width: 100%; height: auto; user-select: none; }
+
+.map-markers { position: absolute; inset: 0; }
+
+.marker {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  min-width: 14px;
+  min-height: 14px;
+  border-radius: 50%;
+  background: var(--panel-alt);
+  border: 2px solid var(--accent);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.marker:hover { filter: brightness(1.3); }
+.marker.dragging { opacity: .7; }
+.marker .marker-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+.marker.active-sighting { border-color: var(--good); background: rgba(67, 181, 129, .25); box-shadow: 0 0 0 3px rgba(67, 181, 129, .25); }
+.marker.requested { border-color: var(--gold); background: rgba(232, 183, 59, .3); box-shadow: 0 0 0 3px rgba(232, 183, 59, .35); }
+/* 增補（共用輪換池與位置推定）：推定位置——虛線框＋右上角「?」角標，
+   明顯但不干擾（不改變顏色語意，requested/active-sighting 的配色維持
+   不變，推定只是額外疊加一層視覺提示）。 */
+.marker.presumed { border-style: dashed; }
+.marker.presumed::after {
+  content: "?";
+  position: absolute;
+  top: -8px; right: -8px;
+  width: 14px; height: 14px;
+  border-radius: 50%;
+  background: var(--gold);
+  color: #1a1400;
+  font-size: 10px;
+  font-weight: 700;
+  display: flex; align-items: center; justify-content: center;
+  line-height: 1;
+}
+.marker.presumed .marker-label { border-style: dashed; }
+
+.marker-label {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  margin-top: 4px;
+  white-space: nowrap;
+  background: rgba(10, 11, 15, .85);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 11px;
+  pointer-events: none;
+}
+.marker-label .price { color: var(--gold); font-weight: 600; margin-left: 4px; }
+.marker.active-sighting .marker-label { border-color: var(--good); }
+.marker.requested .marker-label { border-color: var(--gold); color: var(--gold); }
+
+/* ---------------- popover (新增點位小表單) ---------------- */
+
+.popover {
+  position: absolute;
+  display: none;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  padding: 12px;
+  box-shadow: var(--shadow);
+  z-index: 200;
+  min-width: 220px;
+}
+.popover.open { display: block; }
+.popover h3 { margin: 0 0 8px; font-size: 13px; }
+.popover .row { display: flex; gap: 8px; margin-bottom: 8px; }
+.popover .row input, .popover .row select { flex: 1; width: 100%; }
+.popover .actions { display: flex; justify-content: flex-end; gap: 6px; }
+
+/* ---------------- sidebar ---------------- */
+
+.sidebar-overlay {
+  position: fixed; inset: 0; background: rgba(0,0,0,.5);
+  display: none; z-index: 300;
+}
+.sidebar-overlay.open { display: block; }
+
+.sidebar {
+  position: fixed;
+  top: 0; right: -420px;
+  width: 400px; height: 100%;
+  background: var(--bg-alt);
+  border-left: 1px solid var(--border);
+  z-index: 301;
+  transition: right .18s ease;
+  display: flex;
+  flex-direction: column;
+  box-shadow: var(--shadow);
+}
+.sidebar.open { right: 0; }
+.sidebar-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid var(--border); }
+.sidebar-head h2 { margin: 0; font-size: 15px; }
+.sidebar-body { padding: 14px 16px; overflow-y: auto; flex: 1; }
+
+.item-row { display: flex; align-items: center; gap: 6px; padding: 6px 0; border-bottom: 1px dashed var(--border); }
+.item-row input[type=text] { flex: 1; min-width: 0; }
+.item-row input[type=number] { width: 70px; }
+.item-row select { width: 90px; }
+
+/* 增補（共用輪換池）：展品所屬點位改成可複選——側欄用逐項打勾的清單
+   （比多選 <select> 在窄側欄裡好操作），統計頁展品總表用緊湊的
+   <select multiple>（表格欄位寬度有限）。 */
+.loc-checklist { display: flex; flex-direction: column; gap: 2px; max-height: 160px; overflow-y: auto; flex: 1; min-width: 0; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
+.loc-check-item { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.loc-check-item input { flex: none; }
+/* REVIEW-4 L1：統計頁展品總表的池成員改用 checkbox 清單（跟地圖側欄一致），
+   取代原生 <select multiple>（不按 Ctrl 點一下會清空其他選取、立即存檔，
+   太危險）。表格欄位有限，用比側欄矮一點的高度。 */
+.loc-checklist-compact { max-height: 100px; min-width: 140px; }
+
+/* 位置狀態標示（偵察紀錄表格）：待指派／推定。 */
+.badge-pending { border-style: dashed; }
+.location-cell { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.location-cell select { max-width: 110px; }
+
+.field-group { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
+.field-group label { font-size: 12px; color: var(--text-dim); }
+.hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+
+/* ---------------- run panel ---------------- */
+
+.run-header { display: flex; align-items: center; justify-content: space-between; }
+.run-fields { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.run-fields .field.wide { grid-column: span 2; }
+
+.big-cta { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 60px 0; gap: 14px; }
+.big-cta .sub { color: var(--text-dim); font-size: 13px; }
+
+.sightings-toolbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+
+.optimizer-bags { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 10px; }
+.bag-card { background: var(--panel-alt); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; min-width: 220px; flex: 1; }
+.bag-card h4 { margin: 0 0 6px; font-size: 13px; color: var(--text-dim); }
+.bag-card ul { margin: 0; padding-left: 18px; }
+.capacity-bar { height: 6px; border-radius: 3px; background: var(--bg); overflow: hidden; margin-top: 6px; }
+.capacity-bar > div { height: 100%; background: var(--accent); }
+.warn-box { background: rgba(224, 85, 97, .12); border: 1px solid var(--bad); color: var(--bad); padding: 8px 12px; border-radius: 6px; margin-top: 10px; font-size: 12px; }
+
+/* ---------------- 截圖佐證 ---------------- */
+
+.shot-thumb { font-size: 15px; }
+
+.shot-hover-preview {
+  position: fixed;
+  z-index: 600;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  padding: 4px;
+  box-shadow: var(--shadow);
+  pointer-events: none;
+}
+/* 佐證圖現在是整條擷取寬度（約 614px），縮到 280px 會讓字小到無法複核，
+   所以放寬到接近原尺寸；超出視窗時由 JS 的定位邏輯負責翻邊/夾取。 */
+.shot-hover-preview img { display: block; max-width: 560px; max-height: 340px; border-radius: 3px; }
+
+.img-modal-overlay {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, .75);
+  display: flex; align-items: center; justify-content: center;
+  z-index: 700;
+}
+.img-modal-box { position: relative; max-width: 92vw; max-height: 88vh; }
+.img-modal-img { display: block; max-width: 92vw; max-height: 88vh; border-radius: 6px; box-shadow: var(--shadow); }
+.img-modal-close {
+  position: absolute; top: -14px; right: -14px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 50%;
+  width: 28px; height: 28px; display: flex; align-items: center; justify-content: center;
+}
+
+/* ---------------- stats ---------------- */
+
+.loc-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.loc-card { background: var(--panel-alt); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; }
+.loc-card h4 { margin: 0 0 6px; font-size: 13px; }
+.loc-card ul { margin: 0; padding-left: 16px; font-size: 12px; color: var(--text-dim); }
+
+.run-row { cursor: pointer; }
+.run-detail-row td { background: var(--bg-alt); padding: 10px 16px; }
+
+/* ---------------- settings ---------------- */
+
+.ocr-visual {
+  position: relative;
+  width: 360px;
+  aspect-ratio: 16 / 9;
+  background: #0b0c10;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.ocr-visual .region-box {
+  position: absolute;
+  background: rgba(77, 163, 255, .25);
+  border: 1px solid var(--accent);
+}
+.settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; max-width: 340px; }
+
+.calib-overlay {
+  position: fixed; inset: 0; background: rgba(0,0,0,.7);
+  display: flex; align-items: center; justify-content: center;
+  z-index: 400;
+}
+.calib-modal {
+  background: var(--bg-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px;
+  box-shadow: var(--shadow);
+  max-width: 92vw;
+}
+.calib-hint { margin-bottom: 10px; font-size: 12px; }
+.calib-img-wrap {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+  cursor: crosshair;
+  max-width: 88vw;
+  max-height: 74vh;
+  overflow: hidden;
+}
+.calib-img { display: block; max-width: 88vw; max-height: 74vh; user-select: none; }
+.calib-rect {
+  position: absolute;
+  display: none;
+  background: rgba(77, 163, 255, .25);
+  border: 1px solid var(--accent);
+  pointer-events: none;
+}
+.calib-actions { display: flex; justify-content: flex-end; margin-top: 10px; }
+
+/* ---------------- io ---------------- */
+
+.io-row { display: flex; gap: 24px; flex-wrap: wrap; }
+.io-card { flex: 1; min-width: 280px; }
+.import-result { margin-top: 10px; font-size: 12px; color: var(--text-dim); white-space: pre-line; }
+
+/* ---------------- toast ---------------- */
+
+.toast-stack {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 500;
+}
+.toast {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  padding: 10px 14px;
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  min-width: 220px;
+  animation: toastIn .15s ease-out;
+}
+.toast.error { border-left-color: var(--bad); }
+.toast.success { border-left-color: var(--good); }
+@keyframes toastIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+.text-dim { color: var(--text-dim); }
+.text-gold { color: var(--gold); }
+.text-bad { color: var(--bad); }
+.mono { font-variant-numeric: tabular-nums; }
