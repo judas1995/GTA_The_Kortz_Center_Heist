@@ -251,10 +251,14 @@
   // candidate_location_ids——位置解析可能在背景（其他 sighting 的異動）
   // 觸發重算，這一列本身沒有被使用者直接編輯也要能反映新的位置狀態。
   // REVIEW-4：再納入 location_source / location_conflict（M5/M6）。
+  // MEDIUM-1/2：納入 needs_review / review_reason——雖然目前四種
+  // review_reason 的變動都會同時碰到上面某個既有欄位（間接觸發重繪），
+  // 直接把這兩個欄位也納入訊號比較安全、不必依賴這個巧合。
   function sightingSignature(s) {
     return [
       s.price, s.item_id, s.item_name, s.item_bag_pct, s.is_requested, s.recorded_at, s.has_shot,
       s.location_id, s.location_presumed, s.location_source, s.location_conflict,
+      s.needs_review, s.review_reason,
       (s.candidate_location_ids || []).join(","),
     ].join("|");
   }
@@ -524,11 +528,24 @@
 
     // H7 (a)：raw_text 現在一律保留（就算命中了也存原始 OCR 文字），
     // 讓錯配可以回溯；needs_review 額外標「待確認」提醒使用者複核這筆
-    // 紀錄——REVIEW-4 M6：needs_review 現在有三種可能理由（模糊比對信心度
-    // 低、價格為 0、M2 手動指派的位置後來不再是候選點位之一），文案不再
-    // 固定寫死「低信心度自動比對」（對價格 0 或位置失效的紀錄講這句話是
-    // 誤導）；位置衝突改用獨立的 location_conflict 徽章（見 buildLocationCell
-    // 的 locationStatusBadge），不會再跟這裡的 needs_review 混在一起。
+    // 紀錄。
+    //
+    // MEDIUM-1（Opus 5 review 第五輪）：這裡原本用 if-else **猜**是哪一種
+    // 理由，實測猜錯——前綴命中的紀錄一定有 item_id，且共用池位置尚未收斂
+    // 時 location_id 就是 NULL、candidate_location_ids 非空，這正好符合
+    // 「位置分支」的猜測條件，於是對一筆使用者從未手動指派過的紀錄，顯示
+    // 出「手動指派的位置已不在候選池內，已清除」這種捏造的理由。
+    // MEDIUM-2 修法：理由改由後端算好、隨 sighting 存與回傳
+    // （``review_reason``，見 app/services.py 的 REVIEW_REASON_* 常數），
+    // 前端只負責對應文案，不再自己猜；位置衝突仍用獨立的
+    // location_conflict 徽章（見 buildLocationCell 的 locationStatusBadge），
+    // 不會跟這裡的 needs_review 混在一起。
+    const REVIEW_REASON_LABELS = {
+      low_score: "低信心度自動比對",
+      zero_price: "價格為 0，可能 OCR 沒讀到",
+      prefix_match: "名稱疑似被 OCR 截斷（唯一前綴比對命中），請核對原文",
+      location_cleared: "手動指派的位置已不在候選池內，已清除",
+    };
     const nameCellChildren = [itemSelect];
     if (s.raw_text) {
       nameCellChildren.push(
@@ -536,9 +553,9 @@
       );
     }
     if (s.needs_review) {
-      let reason = "低信心度自動比對";
-      if (s.price <= 0) reason = "價格為 0，可能 OCR 沒讀到";
-      else if (s.item_id && s.location_id == null && (s.candidate_location_ids || []).length) reason = "手動指派的位置已不在候選池內，已清除";
+      // 舊資料庫升級前的紀錄可能沒有 review_reason（見 db.py v7 migration
+      // 的說明：無法可靠回推是哪一種，寧可留白也不猜），這裡退回通用文案。
+      const reason = REVIEW_REASON_LABELS[s.review_reason] || "待確認，請複核這筆紀錄";
       nameCellChildren.push(
         ui.el("div", { class: "badge", style: "font-size:11px; color:#e8b73b;" }, [`⚠ 待確認（${reason}）`])
       );

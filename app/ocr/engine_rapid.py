@@ -69,10 +69,24 @@ __all__ = [
 _MIN_USABLE_HEIGHT = 60
 
 _ENGINE = None
-_ENGINE_LOCK = threading.Lock()
+# L1（Opus 5 review 第五輪）：原本只有一把鎖，同時當「初始化鎖」與「推論
+# 序列化鎖」兩種用途——實測沒有死鎖（兩者不會巢狀互相等待），但會讓
+# 「測試 OCR」在 watcher 背景執行緒連續輪詢時被迫等一次完整推論（實測延遲
+# 0.42~0.75s）。拆成兩把鎖：_INIT_LOCK 只在建立/快取引擎實例時短暫持有，
+# _INFER_LOCK 只在真正呼叫 onnxruntime 推論時持有，兩者職責分離、互不
+# 影響（初始化只會發生一次，之後每次呼叫都只需要拿 _INFER_LOCK）。
+_INIT_LOCK = threading.Lock()
+_INFER_LOCK = threading.Lock()
+
+# L2：建立失敗時快取住失敗結果——沒有這個快取，每次呼叫 is_ocr_available()
+# 或 recognize() 都會重新嘗試 _create_engine()（重新 import + 建立 onnxruntime
+# session），對「這台機器就是不支援」的情況（太舊、沒有 AVX）這是白工，
+# 且會讓每次呼叫的延遲跟著初始化失敗的成本一起放大。快取失敗的例外本身，
+# 之後直接重新丟出，不再重試建立。
+_ENGINE_INIT_ERROR: Optional[Exception] = None
 
 _INSTALL_HINT = (
-    "RapidOCR（onnxruntime）引擎初始化失敗，這台機器的 CPU 可能不支援"
+    "RapidOCR（onnxruntime）引擎初始化失敗，這台機器的 CPU 可能不支援 "
     "onnxruntime 需要的指令集（例如較舊機型缺少 AVX）。"
     "可以到「設定」頁把 OCR 引擎切換為「Windows 內建 OCR」（需要繁體中文"
     "語言包）當作備援，或確認 rapidocr-onnxruntime / onnxruntime 是否正確安裝。"
@@ -87,13 +101,20 @@ def _create_engine():
 
 
 def _get_engine():
-    global _ENGINE
+    global _ENGINE, _ENGINE_INIT_ERROR
     if _ENGINE is not None:
         return _ENGINE
-    with _ENGINE_LOCK:
-        if _ENGINE is None:
-            _ENGINE = _create_engine()
-    return _ENGINE
+    if _ENGINE_INIT_ERROR is not None:
+        raise _ENGINE_INIT_ERROR
+    with _INIT_LOCK:
+        if _ENGINE is None and _ENGINE_INIT_ERROR is None:
+            try:
+                _ENGINE = _create_engine()
+            except Exception as exc:  # noqa: BLE001 - L2：快取失敗結果，見上方說明
+                _ENGINE_INIT_ERROR = exc
+    if _ENGINE is not None:
+        return _ENGINE
+    raise _ENGINE_INIT_ERROR  # type: ignore[misc]
 
 
 def is_ocr_available() -> tuple[bool, str]:
@@ -154,7 +175,7 @@ def _recognize_sync(image: Image.Image) -> OcrResult:
     ocr = _get_engine()
     arr = np.array(image.convert("RGB"))
 
-    with _ENGINE_LOCK:
+    with _INFER_LOCK:
         raw_result, _elapse = ocr(arr)
 
     lines: list[OcrLine] = []

@@ -7,6 +7,7 @@ from __future__ import annotations
 import difflib
 import logging
 import sqlite3
+import threading
 import uuid
 from datetime import datetime
 from typing import Any, Optional
@@ -36,6 +37,19 @@ MATCH_MARGIN_MIN = 0.1
 # 命中分數低於這個值（但仍 >= 門檻）時，標記 needs_review（H7 (c)），
 # 提示使用者這筆自動比對「待確認」。
 REVIEW_SCORE_MAX = 0.9
+
+
+# 增補（MEDIUM-2，Opus 5 review 第五輪）：needs_review 一個布林旗標原本承載
+# 四種完全不同的語意（低分命中／價格為 0／前綴命中／手動指派的位置被清除），
+# API 沒把「是哪一種」傳出來，前端只能用 if-else 猜（見 MEDIUM-1 實測到的
+# 捏造理由「手動指派的位置已不在候選池內，已清除」出現在從未手動指派過的
+# 紀錄上）。改成後端算好 review_reason 存 DB 並隨 sighting 回傳，前端只負責
+# 顯示對應文案，不再自己猜。四種理由裡如果同時成立多種，取「對使用者最有
+# 診斷價值」的一種顯示（見 record_sighting 的判斷順序）。
+REVIEW_REASON_LOW_SCORE = "low_score"
+REVIEW_REASON_ZERO_PRICE = "zero_price"
+REVIEW_REASON_PREFIX_MATCH = "prefix_match"
+REVIEW_REASON_LOCATION_CLEARED = "location_cleared"
 
 
 # 增補（更換 OCR 引擎，RapidOCR 尾字截斷 fallback）：實測 RapidOCR 最主要的
@@ -70,6 +84,29 @@ REVIEW_SCORE_MAX = 0.9
 # （test_fuzzy_match.py）行為完全不變。
 PREFIX_MATCH_MIN_LEN = 3
 
+# HIGH-1（Opus 5 review 第五輪）：唯一前綴規則原本沒有「被截掉的尾字數」
+# 上限，SPEC 原本的安全論證「要求恰好一個候選 -> 對換成另一個真實存在的
+# 同類展品免疫」只在**同族展品全都已經在使用者清單裡**時成立——而清單是
+# 手動維護的，「只建了同族其中一個」是使用初期的常態。實測：清單只有
+# 「裝飾藝術風格戒指」、畫面其實是「裝飾藝術風格耳環」時，'裝飾藝術風'／
+# '裝飾藝術'／'裝飾藝' 這些覆蓋率低到 38% 的片段全部會錯配到「戒指」；
+# 3 字片段（'科卡爾'、'金黃土'）也會配到任意長度的展品（覆蓋率 25%~33%）。
+# 錯配不只是「多一筆待確認」——needs_review 只是提示，不會排除在
+# stats_items 的統計外，錯配的 item_id 會把價格算進**錯誤展品**的
+# min/avg/max/CP 值。
+#
+# 修法：在唯一性判定「之後」，多加一個「候選名稱長度 - 片段長度」
+# （＝被截掉的尾字數）不可超過這個上限的檢查。順序關鍵——必須先判斷唯一性、
+# 再套用這個上限，不能反過來：如果先用「missing <= 上限」過濾掉不符合的
+# 候選、再判斷剩下的是不是唯一，會製造偽唯一（例如清單同時有「科卡爾戒指」
+# 「科卡爾寶石項圈（丹泉石）」「施法的科卡爾彩蛋」時，先過濾掉缺字太多的
+# candidate 可能只剩一個，反而錯誤地判定「科卡爾」這個沒有辨識力的片段
+# 唯一命中）。實測（見 tests/test_fuzzy_match.py）：本輪能救回的 3 個真實
+# 截斷案例（看到我嗎、螳螂捕蟬、古董手鐲）缺字都只有 1 個字，上限訂為 2
+# 完全保留這 3 筆；同時「科卡爾」「金黃土」「裝飾藝術風」「裝飾藝術」這類
+# 低覆蓋率片段（缺字都遠超過 2）全部正確被拒絕。
+PREFIX_MAX_MISSING_CHARS = 2
+
 
 # ---------------------------------------------------------------------------
 # 文字正規化 / 模糊比對
@@ -98,8 +135,21 @@ def normalize_text(s: str) -> str:
     ``scripts/test_ocr_images.py`` 的驗證），不會意外破壞 Windows OCR 既有
     輸出或使用者手動輸入的繁體名稱。
 
-    轉換失敗（理論上不會發生，zhconv 對任意字串都應該安全）時退回未轉換
-    的文字，不讓正規化本身變成比對失敗、甚至請求出錯的來源。
+    轉換失敗（理論上不會發生，zhconv 對任意字串都應該安全——但打包成 exe
+    後如果 zhconv 的資料檔沒被正確收進去，見 build.spec 的 CRITICAL-1 說明，
+    就會在這裡整批失敗）時退回未轉換的文字，不讓正規化本身變成比對失敗、
+    甚至請求出錯的來源。
+
+    HIGH-2（Opus 5 review 第五輪）：這個 except 分支曾經每一次呼叫都
+    ``logger.exception``——一次 record_sighting 對每個候選都會呼叫一次
+    normalize_text，zhconv 一旦壞掉，app.log 會在幾秒內被同一份 traceback
+    灌爆，蓋掉其他真正有用的訊息，且完全沒有任何「使用者可見」的訊號告訴
+    使用者「簡繁換算掛了」——只會看到「OCR 明明讀對了卻都不比對」，無從
+    診斷。改成模組層級只在「狀態轉換」時記一次（比照 ``watcher.py`` 的
+    ``settings_failing`` 寫法：第一次失敗記一次、之後每次呼叫都不再重複記，
+    直到恢復正常才記一次「恢復」），吵鬧地壞掉一次，而不是每次都吵或完全
+    不吵。啟動時的 smoke test（見 ``main.py`` 的 ``check_zhconv``）是這個
+    問題真正的「使用者可見訊號」來源。
     """
     if not s:
         return ""
@@ -113,11 +163,32 @@ def normalize_text(s: str) -> str:
         converted_chars.append(chr(code))
     converted = "".join(converted_chars)
     stripped = "".join(converted.split())
+    global _zhconv_failing
     try:
-        return zhconv.convert(stripped, "zh-hant")
+        result = zhconv.convert(stripped, "zh-hant")
     except Exception:  # noqa: BLE001 - 正規化本身絕不能變成比對失敗的源頭
-        logger.exception("zhconv 簡繁轉換失敗（輸入：%r），退回未轉換文字", stripped)
+        with _ZHCONV_STATE_LOCK:
+            if not _zhconv_failing:
+                logger.exception(
+                    "zhconv 簡繁轉換失敗（輸入：%r），退回未轉換文字——"
+                    "之後同類錯誤不會逐次重複記錄，見 HIGH-2 說明",
+                    stripped,
+                )
+                _zhconv_failing = True
         return stripped
+    if _zhconv_failing:
+        with _ZHCONV_STATE_LOCK:
+            if _zhconv_failing:
+                logger.info("zhconv 簡繁轉換恢復正常")
+                _zhconv_failing = False
+    return result
+
+
+# HIGH-2：normalize_text 的「同類錯誤只在狀態轉換時記一次」旗標（模組層級，
+# 跨執行緒共用——OCR watcher 執行緒與 uvicorn 的 request threadpool 都會呼叫
+# normalize_text，鎖只保護旗標本身的讀寫，不序列化 normalize_text 本身）。
+_zhconv_failing = False
+_ZHCONV_STATE_LOCK = threading.Lock()
 
 
 def _similarity(a: str, b: str) -> float:
@@ -143,17 +214,27 @@ def _scored_candidates(
 def _unique_prefix_match(
     candidates: list[dict[str, Any]], raw_name: str
 ) -> Optional[dict[str, Any]]:
-    """唯一前綴 fallback（見 ``PREFIX_MATCH_MIN_LEN`` 上方大段說明）：
-    ``raw_name`` 正規化後是 ``candidates`` 裡**恰好一個**展品名稱的前綴才算
+    """唯一前綴 fallback（見 ``PREFIX_MATCH_MIN_LEN`` / ``PREFIX_MAX_MISSING_CHARS``
+    上方大段說明）：``raw_name`` 正規化後是 ``candidates`` 裡**恰好一個**
+    展品名稱的前綴、且被截掉的尾字數不超過 ``PREFIX_MAX_MISSING_CHARS`` 才算
     命中。長度門檻擋掉「兩個字以下」這種隨便一個展品開頭都可能符合、幾乎
     沒有辨識力的極短片段；「唯一」是安全性關鍵，任何時候都不可省略——
     兩個以上候選同時符合前綴就是模稜兩可，回傳 None，交給分數比對的結果
-    （通常也是 None）或使用者手動指派。"""
+    （通常也是 None）或使用者手動指派。
+
+    HIGH-1：順序關鍵——**先**判斷唯一性，**再**套用缺字上限，不可反過來
+    （見 ``PREFIX_MAX_MISSING_CHARS`` 上方說明的「偽唯一」陷阱）。"""
     target = normalize_text(raw_name)
     if len(target) < PREFIX_MATCH_MIN_LEN:
         return None
     hits = [c for c in candidates if normalize_text(c["name"]).startswith(target)]
-    return hits[0] if len(hits) == 1 else None
+    if len(hits) != 1:
+        return None
+    hit = hits[0]
+    missing = len(normalize_text(hit["name"])) - len(target)
+    if missing > PREFIX_MAX_MISSING_CHARS:
+        return None
+    return hit
 
 
 def fuzzy_match_item(
@@ -216,6 +297,11 @@ def sighting_to_view(conn: sqlite3.Connection, sighting: dict[str, Any]) -> dict
     view = dict(sighting)
     view["is_requested"] = bool(sighting["is_requested"])
     view["needs_review"] = bool(sighting.get("needs_review", 0))
+    # MEDIUM-2：needs_review 是哪一種理由（見模組頂端 REVIEW_REASON_* 常數），
+    # 前端不再需要自己猜（見 MEDIUM-1）。既有（升級前）資料庫的舊
+    # needs_review=True 紀錄沒有回填 review_reason（無法可靠回推是哪一種，
+    # 見 db.py v7 migration 的說明），這裡維持 None，前端顯示通用文案。
+    view["review_reason"] = sighting.get("review_reason")
     # 增補（截圖佐證）：has_shot 直接讀 DB 欄位（由 app/api.py 在實際寫入/
     # 刪除截圖檔成功時同步維護），不對每一筆做檔案系統 IO——列表 API 一次
     # 要回幾十筆，逐筆 stat() 檔案太昂貴。
@@ -463,9 +549,13 @@ def resolve_run_locations(conn: sqlite3.Connection, run_id: int, commit: bool = 
                 # 內了（池被編輯過，含池整個被清空）——不能讓 UI 顯示一個
                 # 連候選清單都選不到的「確定」位置。清除並標記待覆核，
                 # 交回下面重新解析（可能因為唯一候選/排除法立刻又確定）。
+                # MEDIUM-2：review_reason 明確標成 location_cleared（見模組
+                # 頂端 REVIEW_REASON_* 常數），前端才有辦法顯示正確理由，
+                # 不再靠 if-else 猜（MEDIUM-1 修的就是這個猜錯的案例）。
                 _set(
                     s["uid"], location_id=None, location_presumed=False,
                     location_source=None, needs_review=True,
+                    review_reason=REVIEW_REASON_LOCATION_CLEARED,
                 )
             else:
                 fixed_by_location.setdefault(s["location_id"], []).append(s["uid"])
@@ -681,6 +771,20 @@ def record_sighting(
         return None
 
     if is_primary:
+        # MEDIUM-3（Opus 5 review 第五輪）：主目標的模糊比對也會吃到唯一前綴
+        # fallback（例如「最後的」截到「最後的放縱」，score=0.750，經由前綴
+        # 命中）——這裡沒有 sighting、沒有 needs_review 可以標記複核，命中後
+        # 直接靜默改寫 run.primary_name。決策：**保留**（不特別關掉主目標的
+        # 前綴 fallback），理由記在 SPEC.md「增補（更換 OCR 引擎）」段落：
+        # HIGH-1 加上的 PREFIX_MAX_MISSING_CHARS 上限對主目標與次要目標是
+        # 同一份實作（fuzzy_match_item 內部呼叫的就是同一支
+        # _unique_prefix_match），主目標候選清單通常只有 1~2 筆這件事沒有
+        # 讓風險失控——上限已經把「最多能被截掉幾個字」鎖死在 2，就算候選
+        # 清單只有一筆，也不可能出現「3 字片段配對到 10 幾字展品」這種
+        # 誇張錯配；唯一犧牲的是「沒有複核提示」這件事本身，跟 SPEC 既有
+        # 「主目標.jpg 漏字」的已知取捨性質相同（使用者可從 UI 上的主目標
+        # 名稱直接看到最終結果，發現不對可以手動更正，不像次要目標藏在
+        # 一長串列表裡不容易注意到）。
         primary_candidates = db.list_items_by_type(conn, "primary")
         matched = fuzzy_match_item(primary_candidates, raw_name)
         final_name = matched["name"] if matched is not None else raw_name
@@ -704,11 +808,25 @@ def record_sighting(
     # 把 None 轉成 0 送過來），這種紀錄同樣要標成待確認，否則會有一筆「0 元」
     # 靜靜混在清單裡，使用者以為那件東西真的不值錢。佐證截圖現在會帶到
     # bbox 以外的範圍，通常看得到漏讀的那行價格，可以直接手動改回來。
-    needs_review = (
-        matched_via_prefix
-        or (matched is not None and score < REVIEW_SCORE_MAX)
-        or price <= 0
-    )
+    #
+    # MEDIUM-1 + MEDIUM-2（Opus 5 review 第五輪）：needs_review 這個布林旗標
+    # 原本承載三種語意（前綴命中／低分命中／價格為 0），加上
+    # resolve_run_locations 那邊的第四種（手動指派的位置被清除，見下方），
+    # API 回應完全沒有「是哪一種」的痕跡——前端只能用 if-else 猜，猜錯就會
+    # 出現「手動指派的位置已不在候選池內，已清除」這種對從未手動指派過的
+    # 紀錄捏造出來的理由（見 app/static/js/runs.js 的 MEDIUM-1 修正）。這裡
+    # 明確算出 review_reason 存進 DB 並隨 sighting 回傳；三種理由若同時成立，
+    # 依「對使用者最有診斷價值」排序只取一個（前綴命中代表名稱本身確定
+    # 不完整，最值得優先顯示；其次是價格 0——這代表 OCR 那一行整行沒讀到；
+    # 分數偏低但至少讀到完整價格/名稱，相對最不緊急）。
+    review_reason: Optional[str] = None
+    if matched_via_prefix:
+        review_reason = REVIEW_REASON_PREFIX_MATCH
+    elif price <= 0:
+        review_reason = REVIEW_REASON_ZERO_PRICE
+    elif matched is not None and score < REVIEW_SCORE_MAX:
+        review_reason = REVIEW_REASON_LOW_SCORE
+    needs_review = review_reason is not None
 
     existing = None
     if item_id is not None:
@@ -728,6 +846,7 @@ def record_sighting(
             price=price,
             is_requested=is_requested,
             needs_review=needs_review,
+            review_reason=review_reason,
             recorded_at=now_iso(),
         )
         uid = existing["uid"]
@@ -745,6 +864,7 @@ def record_sighting(
             is_requested=is_requested,
             source=source,
             needs_review=needs_review,
+            review_reason=review_reason,
         )
         deduped = False
 
@@ -885,7 +1005,9 @@ def run_detail(conn: sqlite3.Connection, run: dict[str, Any]) -> dict[str, Any]:
 # 合併後消失。has_shot 匯入端不會信任這個值（見 import_data 的說明，
 # 一律以本機實際檔案系統為準），純粹是「匯出當下這台機器自己看到的狀態」
 # 這個事實的 round-trip，方便使用者事後核對來源端的紀錄。
-EXPORT_SCHEMA_VERSION = 3
+# v4（MEDIUM-2）：額外帶 review_reason（見 REVIEW_REASON_* 常數），
+# round-trip「needs_review 是哪一種」這個訊號，跨機合併後不會消失。
+EXPORT_SCHEMA_VERSION = 4
 
 
 def export_data(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -917,6 +1039,8 @@ def export_data(conn: sqlite3.Connection) -> dict[str, Any]:
                 # L5：見 EXPORT_SCHEMA_VERSION 上方的說明。
                 "needs_review": bool(s.get("needs_review", 0)),
                 "has_shot": bool(s.get("has_shot", 0)),
+                # v4（MEDIUM-2）：見 EXPORT_SCHEMA_VERSION 上方的說明。
+                "review_reason": s.get("review_reason"),
             })
         out_runs.append({
             **{k: run[k] for k in ("id", "started_at", "ended_at", "primary_name", "primary_price", "players", "note")},
@@ -1086,6 +1210,10 @@ def import_data(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, 
                     is_requested=bool(s_in.get("is_requested", False)),
                     source=s_in.get("source", "manual"),
                     needs_review=bool(s_in.get("needs_review", False)),
+                    # v4（MEDIUM-2）：review_reason 直接照單全收（不像
+                    # has_shot 需要以本機檔案系統驗證，這個欄位純粹是文字
+                    # 訊號，沒有跨機安全性疑慮）。
+                    review_reason=s_in.get("review_reason"),
                     # L5：has_shot 刻意不從 s_in 讀——匯出格式本來就不含截圖
                     # 檔案本身（見「增補（截圖佐證）」#4：匯出/匯入不含圖片），
                     # 匯入端沒有對應的 data/shots/<uid>.jpg，一律以本機實際

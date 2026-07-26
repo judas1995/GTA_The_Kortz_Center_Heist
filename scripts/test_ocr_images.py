@@ -44,9 +44,15 @@
 
 用法：
     python scripts/test_ocr_images.py
+    python scripts/test_ocr_images.py --engine windows
+
+L6（Opus 5 review 第五輪）：``--engine`` 讓這個腳本可以指定 "rapidocr"
+（預設）或 "windows"，SPEC.md 的引擎對照表（換引擎前後的命中率比較）才能
+重新用同一支腳本實測驗證，不用寫死一份只能測 RapidOCR 的版本。
 """
 from __future__ import annotations
 
+import argparse
 import sys
 import time
 from pathlib import Path
@@ -187,11 +193,13 @@ def names_match(actual: str, expected: str) -> bool:
     return services.normalize_text(actual) == services.normalize_text(expected)
 
 
-def run_case(path: Path, region: dict[str, float]) -> tuple[list[dict[str, Any]], float]:
+def run_case(
+    path: Path, region: dict[str, float], engine_name: str = "rapidocr"
+) -> tuple[list[dict[str, Any]], float]:
     full = Image.open(path)
     cropped = crop_region(full, region)
     t0 = time.monotonic()
-    result = engine.recognize(cropped)
+    result = engine.recognize(cropped, engine_name=engine_name)
     elapsed = time.monotonic() - t0
     return parse_notifications(result, cropped), elapsed
 
@@ -216,8 +224,10 @@ def compare(actual: list[dict[str, Any]], expected: list[dict[str, Any]]) -> tup
     return (len(problems) == 0), problems
 
 
-def run_group(cases: list[tuple[str, list[dict[str, Any]]]], label: str) -> tuple[int, int, float]:
-    print(f"\n=== {label}（region={REGION}）===")
+def run_group(
+    cases: list[tuple[str, list[dict[str, Any]]]], label: str, engine_name: str = "rapidocr"
+) -> tuple[int, int, float]:
+    print(f"\n=== {label}（region={REGION}，engine={engine_name}）===")
     passed = 0
     total = 0
     total_elapsed = 0.0
@@ -229,7 +239,7 @@ def run_group(cases: list[tuple[str, list[dict[str, Any]]]], label: str) -> tupl
             print(f"[SKIP] {name}：找不到檔案 {path}")
             continue
         total += 1
-        actual, elapsed = run_case(path, REGION)
+        actual, elapsed = run_case(path, REGION, engine_name)
         total_elapsed += elapsed
         ok, problems = compare(actual, expected)
         passed += int(ok)
@@ -281,8 +291,10 @@ SECONDARY_CATALOG: list[dict[str, Any]] = [
 PRIMARY_CATALOG: list[dict[str, Any]] = [{"id": 1, "name": "最後的放縱"}]
 
 
-def hit_rate_group(cases: list[tuple[str, list[dict[str, Any]]]], label: str) -> tuple[int, int, list[str]]:
-    print(f"\n=== 端到端展品命中率：{label}（region={REGION}）===")
+def hit_rate_group(
+    cases: list[tuple[str, list[dict[str, Any]]]], label: str, engine_name: str = "rapidocr"
+) -> tuple[int, int, list[str]]:
+    print(f"\n=== 端到端展品命中率：{label}（region={REGION}，engine={engine_name}）===")
     hit = 0
     total = 0
     misses: list[str] = []
@@ -291,7 +303,7 @@ def hit_rate_group(cases: list[tuple[str, list[dict[str, Any]]]], label: str) ->
         if not path.exists():
             print(f"[SKIP] {name}：找不到檔案 {path}")
             continue
-        actual, _elapsed = run_case(path, REGION)
+        actual, _elapsed = run_case(path, REGION, engine_name)
         for i, exp in enumerate(expected):
             total += 1
             if i >= len(actual):
@@ -321,15 +333,31 @@ def hit_rate_group(cases: list[tuple[str, list[dict[str, Any]]]], label: str) ->
     return hit, total, misses
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--engine",
+        choices=("rapidocr", "windows"),
+        default="rapidocr",
+        help="要驗證的 OCR 引擎（預設 rapidocr）。windows 需要繁體中文 Windows OCR 語言套件。",
+    )
+    return parser.parse_args()
+
+
 def main() -> int:
-    available, msg = engine.is_ocr_available()
-    print(f"is_ocr_available() -> {available}, {msg}")
+    args = parse_args()
+    engine_name = args.engine
+
+    available, msg = engine.is_ocr_available(engine_name=engine_name)
+    print(f"is_ocr_available(engine_name={engine_name!r}) -> {available}, {msg}")
     if not available:
         print("OCR 不可用，僅能交付 tests/test_parser.py 的純邏輯測試（純解析邏輯不受影響）。")
         return 1
 
-    passed_1440, total_1440, avg_1440 = run_group(CASES_1440P, "1440p 原生截圖（8 張）")
-    passed_720, total_720, avg_720 = run_group(CASES_720P, "720p 實戰回報截圖（8 張，檔案本身仍是 2560x1440）")
+    passed_1440, total_1440, avg_1440 = run_group(CASES_1440P, "1440p 原生截圖（8 張）", engine_name)
+    passed_720, total_720, avg_720 = run_group(
+        CASES_720P, "720p 實戰回報截圖（8 張，檔案本身仍是 2560x1440）", engine_name
+    )
 
     print("\n=== 結論 ===")
     print(
@@ -347,8 +375,8 @@ def main() -> int:
         "使用者可以用佐證截圖 + 手動指派修正，跟舊版「最後的放縱」漏字是同一種已知取捨。"
     )
 
-    hit_1440, expected_1440, misses_1440 = hit_rate_group(CASES_1440P, "1440p 原生 8 張")
-    hit_720, expected_720, misses_720 = hit_rate_group(CASES_720P, "720p 實戰回報 8 張")
+    hit_1440, expected_1440, misses_1440 = hit_rate_group(CASES_1440P, "1440p 原生 8 張", engine_name)
+    hit_720, expected_720, misses_720 = hit_rate_group(CASES_720P, "720p 實戰回報 8 張", engine_name)
 
     print("\n=== 端到端展品命中率總結（唯一前綴 fallback 生效後）===")
     print(f"1440p：{hit_1440}/{expected_1440}")

@@ -578,6 +578,13 @@ RapidOCR 整體大勝 Windows OCR，但在使用者天天使用的 1440p 原生�
 符合，前綴規則才只能救「殘缺到已經不成語意、但仍唯一指向來源展品」的
 截斷，天生對「換成另一個真實存在的同類展品」免疫。
 
+**追加（第五輪 review，HIGH-1）**：上面「唯一」這個安全論證只在「同族展品
+全都在使用者清單裡」時成立，清單只建了同族其中一個是使用初期常態——實測
+清單只有「裝飾藝術風格戒指」時，`裝飾藝術風`/`裝飾藝術`（覆蓋率
+38%~50%）會被誤配到「戒指」。修法：加上 `PREFIX_MAX_MISSING_CHARS`（=2）
+上限——唯一性判定**之後**，額外要求被截掉的尾字數不超過這個上限，順序
+不可反過來（詳見本章節結尾「第五輪修正」的說明）。
+
 **順序**（見 `fuzzy_match_item_detailed`）：分數比對（既有門檻 + margin）
 優先，只有分數比對判定未命中時才嘗試前綴 fallback。理由：分數比對是既有、
 涵蓋面更廣、經過完整測試驗證的機制，對「殘留字數夠多」的合法截斷（例如
@@ -592,7 +599,9 @@ RapidOCR 整體大勝 Windows OCR，但在使用者天天使用的 1440p 原生�
 **實測驗證**（`tests/test_fuzzy_match.py` 新增測項）：
 
 - 救回 3 個實戰漏配（1440p：看到我嗎、螳螂捕蟬；720p：`example_720_1.jpg`
-  的古董手鐲）+ 額外驗證「古董手」「生育女」等截斷片段的救回能力。
+  的古董手鐲；缺字都只有 1 個字，在 `PREFIX_MAX_MISSING_CHARS` 上限內）。
+  第五輪 review 前的版本額外驗證過「生育女」（缺 5 個字）也能被救回，加上
+  上限後這個案例正確地不再命中（見本章節結尾「第五輪修正」的 HIGH-1）。
 - H7 當初擋掉的 5 個錯配案例（裝飾藝術風格耳環→戒指、拜占庭方耳環→圓
   耳環、生育女神像（銀）→（金）、淫蕩鞦韆七零號→六九號、女公爵夫人→
   女公爵），前綴規則生效後**一個都沒有**被重新放行。
@@ -639,10 +648,17 @@ runtime hook）。體積控制（實測踩坑：直接收會連帶牽連進不�
 實測本機打包（同時保留 winsdk 備援引擎 + rapidocr 主引擎）約 108MB，
 其中最大的單一檔案是 `cv2.pyd`（opencv-python 含 GUI 相依，約 90MB）——
 若要進一步壓體積，正式建置時可在乾淨 venv 裡改裝 `opencv-python-headless`
-（drop-in 相容，不需要改程式碼）取代 `opencv-python`。已用實際打包好的
-exe（非開發環境）驗證：呼叫 `/api/calibration/test` 能完整跑完
-截圖→OCR→解析並回傳正確結果，確認 ONNX 模型路徑在 frozen 模式下能正確
-解析、推論真的能動（不是只有能啟動）。
+（drop-in 相容，不需要改程式碼）取代 `opencv-python`。
+
+**CRITICAL-1（第五輪 review）**：上面這段當時只驗證了「呼叫
+`/api/calibration/test` 能完整跑完截圖→OCR→解析」，這條路徑**不經過**
+`app.services.normalize_text` / 模糊比對——`zhconv` 的簡繁對照表
+（`zhconv/zhcdict.json`）是套件的 package data，只把 `"zhconv"` 加進
+`hiddenimports` 收不到這個檔案，exe 裡簡繁正規化因此靜默失效（RapidOCR
+輸出簡體、清單是繁體，比對系統性失敗），但這條驗收路徑到不了比對層，完全
+沒發現。修法與正確的驗收方式見本章節結尾「第五輪修正」；`build.spec`
+現在額外 `collect_data_files("zhconv")` 並自我驗證（`assert` 收不到就讓
+build 失敗）。
 
 ### 效能
 
@@ -651,3 +667,167 @@ exe（非開發環境）驗證：呼叫 `/api/calibration/test` 能完整跑完
 （1x + 放大一次，取字數較多者）平均約 0.4~0.6s，觸發二值化/3x 救援時可達
 0.5~0.8s 以上。RapidOCR 實例（含 onnxruntime session）只初始化一次並重用
 （實測 init ~0.5~0.6s），跨執行緒共用時用鎖序列化實際推論呼叫。
+
+## 增補（2026-07-26 Opus 5 review 第五輪，REVIEW-5.md：打包驗收補洞 + 前綴規則加固）
+
+統計：CRITICAL 1、HIGH 3、MEDIUM 5、LOW 7。本輪全部修完（LOW 6 項全修，
+MEDIUM-4 只做了 reviewer 建議「可延後但便宜」的迴歸測試那一小項，完整的
+「CJK 行改用字高估字寬並從行右緣往左排」重構本身延後）。
+
+### CRITICAL-1 的教訓：打包驗收必須走到比對層，不能只到 parser
+
+上一輪（第四輪換引擎）的打包驗收呼叫 `/api/calibration/test`，這條路徑
+只到「截圖 → OCR → parser」為止，**完全不經過**
+`app.services.normalize_text` / `fuzzy_match_item_detailed`——而
+`zhconv` 的簡繁對照表（`zhconv/zhcdict.json`）是套件內的 package data，
+惰性載入，只把 `"zhconv"` 加進 `hiddenimports`（只收 `.py` 模組）收不到
+這個 json 檔，PyInstaller 6.6 與 pyinstaller-hooks-contrib 都沒有內建的
+zhconv hook。後果：exe 裡第一次呼叫 `zhconv.convert()` 時丟
+`FileNotFoundError`（`sys._MEIPASS/zhconv/zhcdict.json` 不存在），被
+`normalize_text` 的 `except` 吞掉、靜默退回未轉換文字——RapidOCR 輸出簡體、
+展品清單是繁體，模糊比對系統性失敗，但因為驗收路徑到不了這一層，完全沒被
+發現：實測同一份 spec 打出來的 exe，端到端展品命中率從開發環境的 25/30
+掉到 17/30。
+
+**修法**（`build.spec`）：`datas += collect_data_files("zhconv")`，並加
+`assert any("zhcdict.json" in d[0] for d in datas)` 自我驗證（收不到就讓
+build 直接失敗，不會再打出一份看起來成功、實際缺料的 exe）。
+
+**打包驗收方式也跟著改**：不能再只驗證「OCR 能不能跑完」，必須驗證
+「完整管線（含比對層）能不能跑完」——本輪的驗收方式是啟動打包出來的
+exe，直接對它的 `/api/sightings/ocr` POST 一筆**簡體** `raw_name`（例如
+`古董手镯`、`滾！`的簡體「滚！」、`裝飾用科卡爾彩蛋`的簡體
+「装飾用科卡爾彩蛋」），確認回應的 `item_id` 有值、`item_name` 是對應的
+**繁體**展品名稱。這一步做完才算真正驗證了 zhconv 資料在 frozen 模式下
+確實可以被載入與使用，不是只有「exe 能開機」。
+
+### HIGH-1：唯一前綴規則加上「缺字上限」
+
+見上方「展品比對：唯一前綴 fallback」一節——`_unique_prefix_match` 原本
+只要求「恰好一個候選」，沒有限制被截掉的尾字數。這個安全論證只在
+「同族展品全都在使用者清單裡」時成立，清單只建了同族其中一個是使用初期
+常態：實測清單只有「裝飾藝術風格戒指」時，`裝飾藝術風`/`裝飾藝術`（覆蓋率
+38%~50%）會被誤配到「戒指」；`科卡爾`/`金黃土` 這類 3 字片段也會配到任意
+長度的展品。
+
+修法：`app/services.py` 新增 `PREFIX_MAX_MISSING_CHARS = 2`——唯一性判定
+**之後**，額外要求「候選名稱長度 - 片段長度」（被截掉的尾字數）不超過這個
+上限。**順序關鍵**：必須先判斷唯一性、再套用缺字上限，反過來做（先用
+「缺字 <= 上限」過濾候選、再判斷剩下的是不是唯一）會製造偽唯一（例如清單
+同時有「科卡爾戒指」「科卡爾寶石項圈（丹泉石）」，先過濾掉後者會讓
+「科卡爾」誤判為只剩一個候選而放行）。實測（`tests/test_fuzzy_match.py`）：
+本輪能救回的 3 個真實截斷案例（看到我嗎、螳螂捕蟬、古董手鐲，缺字都只有
+1 個字）在上限 2 之內全部保留；`科卡爾`/`金黃土`/`裝飾藝術風`/`裝飾藝術`
+這類低覆蓋率片段全部正確拒絕。
+
+上一輪「實測驗證」列出的救回清單（`test_unique_prefix_rescues_known_
+truncation_cases`）原本額外驗證了「生育女」->「生育女神像（金）」（缺 5
+個字）——加上上限後這個案例不再被前綴規則救回（缺字數超過上限），已從
+測試裡移除，不再是本規則要保護的案例（這正是這個上限存在的目的）。
+
+### HIGH-2：normalize_text 吵鬧地壞掉，而不是靜默退化
+
+`zhconv.convert()` 失敗時，原本 `logger.exception` 在**每一次**
+`normalize_text` 呼叫都執行——一次 `record_sighting` 對每個候選都會呼叫
+一次，zhconv 一旦壞掉，`app.log` 會在幾秒內被同一份 traceback 灌爆。
+修法：模組層級只在「狀態轉換」時記一次（比照 `watcher.py` 的
+`settings_failing` 寫法），且完全沒有任何使用者可見的訊號告知「簡繁換算
+掛了」——`main.py` 新增 `check_zhconv()`，啟動時跑一次
+`zhconv.convert("测试", "zh-hant")` smoke test，失敗時比照 OCR 不可用的
+做法印出明確的中文警告（含「詳細錯誤」），不中斷啟動（跟 OCR 不可用一樣，
+只有模糊比對這個功能會退化，網頁 UI 本身完全可用）。
+
+### HIGH-3：RapidOCR 啟動失敗時，「切回 Windows 引擎」的救援路徑現在真的有效
+
+`main.py` 原本只有 `ocr_available`（啟動時算一次）為真時才呼叫
+`start_watcher`——RapidOCR 起不來時 watcher 執行緒從頭到尾沒被建立，
+使用者照設定頁指引切到 Windows 引擎完全無效（根本沒有輪詢在跑），且沒有
+任何訊號告知這件事。修法（採 reviewer 建議的較完整做法）：`main.py` 的
+`launch_after_ready` 現在**無條件**呼叫 `start_watcher`——`watcher.py`
+本身就有 per-frame 的 `ocr_failing` 節流（失敗不會洗版 log 或讓迴圈掛掉），
+且每一圈都重讀 settings 的 `ocr_engine`，所以不論目前引擎能不能動，
+watcher 都會啟動；使用者到設定頁切換引擎，下一次輪詢真的會生效，不需要
+重啟本工具。另新增 `GET /api/ocr/status`（回傳
+`{engine, available, message}`），設定頁即時顯示目前選用引擎的可用性，
+取代原本只能盯主控台視窗的方式，設定頁的「下一次輪詢即會套用新引擎」
+文案現在對兩個方向都是真的。
+
+### MEDIUM-1 + MEDIUM-2：needs_review 的理由由後端算好，不再由前端猜
+
+`needs_review` 一個布林旗標承載四種語意（低分命中／價格為 0／前綴命中／
+手動指派的位置被清除），API 沒把「是哪一種」傳出來，前端（`runs.js`）原本
+用 if-else 猜——實測猜錯：前綴命中的紀錄一定有 `item_id`，共用池未收斂時
+`location_id` 為 NULL、`candidate_location_ids` 非空，正好符合「位置分支」
+的猜測條件，於是對一筆從未手動指派過的紀錄，顯示出「手動指派的位置已不在
+候選池內，已清除」這種捏造的理由。
+
+修法：新增 `sightings.review_reason`（TEXT NULL，schema v7，見
+`app/db.py` 的 `_migrate_v7_add_sighting_review_reason`）——值為
+`"low_score"` / `"zero_price"` / `"prefix_match"` / `"location_cleared"`
+之一（`app/services.py` 的 `REVIEW_REASON_*` 常數），由 `record_sighting`
+與 `resolve_run_locations`（M2 的位置被清除情境）明確算出並寫入，隨
+sighting 回傳；三種理由若同時成立，依「對使用者最有診斷價值」排序只取
+一個（前綴命中 > 價格為 0 > 分數偏低）。前端只負責把 `review_reason`
+對應成文案顯示，不再自己猜。使用者手動指派展品/位置後，`review_reason`
+跟著 `needs_review` 一起被清成 `None`。既有（升級前）資料庫的舊
+`needs_review=1` 紀錄**不回填** `review_reason`（無法可靠回推是哪一種，
+寧可顯示通用文案也不要猜錯）。匯出/匯入格式同步升到 `schema_version=4`，
+round-trip 這個欄位。
+
+### MEDIUM-3：主目標的前綴 fallback——決策保留
+
+`fuzzy_match_item`（主目標分支用的就是這支）也會吃到唯一前綴 fallback
+（例如 `最後的` 截到 `最後的放縱`，score=0.750，經由前綴命中）——主目標
+沒有 sighting、沒有 needs_review 可以標記複核，命中後直接改寫
+`run.primary_name`。決策：**保留**（不特別關掉主目標的前綴 fallback）。
+理由：HIGH-1 加上的 `PREFIX_MAX_MISSING_CHARS` 上限對主目標與次要目標是
+同一份實作（`fuzzy_match_item` 內部呼叫的是同一支 `_unique_prefix_match`），
+主目標候選清單通常只有 1~2 筆這件事本身沒有讓風險失控——上限已經把
+「最多能被截掉幾個字」鎖死在 2，就算候選清單只有一筆，也不可能出現
+「3 字片段配對到 10 幾字展品」這種誇張錯配；唯一犧牲的是「沒有複核提示」，
+跟本節「已知限制」記錄的「主目標.jpg 漏字」是同一種已知取捨——主目標名稱
+直接顯示在 UI 上，使用者一眼就能發現不對、手動更正，不像次要目標藏在
+一長串列表裡不容易注意到。
+
+### MEDIUM-4：迴歸測試補強（其餘部分延後）
+
+word 等分在「RapidOCR 掉字但框沒縮」時可能偏差達 1~3 字寬——已確認屬風險
+非缺陷（三個下游功能：名稱切出精確、bbox 精確、黃色偵測餘裕充足），完整的
+「CJK 行改用字高估字寬並從行右緣往左排」重構本輪延後，但補了 reviewer
+建議「便宜且能防止未來改壞」的迴歸測試：
+`tests/test_ocr_engine.py` 新增
+`test_line_to_ocr_line_last_char_right_edge_matches_line_right_edge_regression`，
+對多組會觸發浮點捨入誤差的寬度／字數組合（質數字數、無法整除寬度）釘住
+「最後一字右緣 = 行右緣」這個不變量，避免未來有人改動等分演算法（例如
+改成逐字各自四捨五入寬度、累加座標）而不小心打破它。
+
+### MEDIUM-5：build.spec 的體積控制過濾改成自我驗證
+
+`a.binaries` 對 ffmpeg/opencv_videoio 的二次過濾原本沒有自我驗證，
+PyInstaller 升級後 hook-cv2 的檔名規則若改變，這個過濾會靜默失效——build
+log 完全正常，exe 只是悄悄從 108MB 胖回 160MB+。修法：改成先數出實際濾掉
+的檔案數，`assert` 濾掉數量 >= 2，濾不到就讓 build 直接失敗；同理 zhconv
+的 `collect_data_files` 結果也加了 `assert`（見 CRITICAL-1）。
+
+### LOW 項目
+
+- L1：`engine_rapid.py` 的 `_ENGINE_LOCK` 拆成 `_INIT_LOCK`（只在建立/
+  快取引擎實例時用）與 `_INFER_LOCK`（只在推論呼叫時用），避免「測試 OCR」
+  被 watcher 輪詢中的推論擋住。
+- L2：`_get_engine()` 建立失敗時快取住失敗的例外（`_ENGINE_INIT_ERROR`），
+  不再每次呼叫都重試 `_create_engine()`。
+- L4：`engine_rapid._INSTALL_HINT` 字串串接少一個空格（顯示成「不支援
+  onnxruntime」），已補上。
+- L5：`engine_windows.__all__` 補上 `resolution_warning`；
+  `app/ocr/__init__.py` 也重新匯出 `resolution_warning`。
+- L6：`scripts/test_ocr_images.py` 新增 `--engine {rapidocr,windows}`
+  參數，SPEC 的引擎對照表可以重新用同一支腳本對兩個引擎分別驗證。
+- L3、L7：維持 reviewer 建議「記錄在 SPEC、不改程式碼」——L3
+  （`engine_windows._get_engine()` 無鎖）是備援路徑，影響小；L7
+  （`normalize_text` 會把部分合法繁體改成罕用異體字，如 公里→公裏、
+  台灣→臺灣）兩邊對稱套用不影響比對正確性，只有
+  `find_unmatched_sighting_by_normalized_raw` 的去重會把只差異體字的兩筆
+  合併，可接受。
+
+打包排除清單、簡繁正規化、唯一前綴 fallback 三節（上方）已就地補上本輪的
+修正說明，不重複列在這裡。

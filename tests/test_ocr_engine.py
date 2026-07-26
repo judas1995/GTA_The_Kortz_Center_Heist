@@ -122,6 +122,38 @@ def test_line_to_ocr_line_bbox_matches_line_extent_for_price_line():
     assert abs(bottom - 168.0) < 1e-6
 
 
+def test_line_to_ocr_line_last_char_right_edge_matches_line_right_edge_regression():
+    """MEDIUM-4（Opus 5 review 第五輪）：word 等分「不改變行的外接框」是
+    parser 三個功能（黃色偵測／截圖佐證 bbox／名稱切出）能安全共用這份合成
+    座標的前提，其中「最後一個字的右緣＝行右緣」尤其重要——截圖佐證的 bbox
+    與黃色偵測都仰賴外接框確實涵蓋到最後一個字。真正的座標誤差來源不是
+    等分本身（見 MEDIUM-4 的分析：等分在數學上永遠精確吻合外接框），而是
+    RapidOCR 偵測框涵蓋整行、但 rec 輸出漏字時，字數 n 變少、單字寬度被
+    撐開——但那是「輸入的字數變少」的問題，不是這個合成函式本身的 bug。
+    這裡對多組可能觸發浮點捨入誤差的寬度／字數組合（質數字數、無法整除
+    寬度）做迴歸測試，釘住這個不變量，避免未來有人改動等分演算法（例如
+    改成逐字各自四捨五入寬度、累加座標）而不小心打破它。"""
+    cases = [
+        (300.0, 3),
+        (301.0, 7),
+        (100.0, 1),
+        (333.3, 5),
+        (10.0, 13),
+        (999.97, 11),
+    ]
+    for width, n_chars in cases:
+        box = [[0.0, 0.0], [width, 0.0], [width, 20.0], [0.0, 20.0]]
+        text = "測" * n_chars
+        line = engine_rapid._line_to_ocr_line(box, text)
+        assert line is not None
+        assert len(line.words) == n_chars
+        first, last = line.words[0], line.words[-1]
+        assert abs(first.x - 0.0) < 1e-6, f"width={width} n_chars={n_chars}：第一字左緣應等於行左緣"
+        assert abs((last.x + last.w) - width) < 1e-6, (
+            f"width={width} n_chars={n_chars}：最後一字右緣={last.x + last.w} 應等於行右緣={width}"
+        )
+
+
 def test_resolution_warning_rapid_only_warns_on_extreme_tiny_capture():
     assert engine_rapid.resolution_warning(Image.new("RGB", (307, 374))) is None
     assert engine_rapid.resolution_warning(Image.new("RGB", (200, 200))) is None

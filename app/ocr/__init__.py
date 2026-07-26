@@ -20,6 +20,7 @@ from app.ocr.engine import (
     is_ocr_available,
     recognize,
     recognize_async,
+    resolution_warning,
 )
 from app.ocr.parser import OcrLine, OcrResult, OcrWord, parse_notifications
 from app.ocr.watcher import start_watcher, stop_watcher
@@ -28,6 +29,11 @@ __all__ = [
     "is_ocr_available",
     "recognize",
     "recognize_async",
+    # L5（Opus 5 review 第五輪）：resolution_warning 原本沒有從
+    # app.ocr.engine 重新匯出到這裡（雖然 app/api.py 直接 import
+    # app.ocr.engine 繞過了這個問題，所以功能上一直能動，但這個套件
+    # 對外介面的文件——見模組頂端 docstring——理應完整）。
+    "resolution_warning",
     "DEFAULT_ENGINE",
     "VALID_ENGINES",
     "OcrLine",

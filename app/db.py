@@ -244,6 +244,32 @@ def _migrate_v6_location_source_and_conflict(conn: sqlite3.Connection) -> None:
     conn.execute("DROP INDEX IF EXISTS idx_items_location")
 
 
+def _migrate_v7_add_sighting_review_reason(conn: sqlite3.Connection) -> None:
+    """v6 -> v7（Opus 5 review 第五輪，REVIEW-5.md MEDIUM-1/MEDIUM-2）。
+
+    背景：``sightings.needs_review`` 是單一布林旗標，但實際承載四種完全
+    不同的語意（低分命中／價格為 0／唯一前綴命中／手動指派的位置後來不再
+    是候選點位之一），API 沒有把「是哪一種」傳出來，前端只能用 if-else
+    猜——實測猜錯：前綴命中的紀錄（一定有 item_id、location_id 未收斂前為
+    NULL）被前端誤判成「手動指派的位置已不在候選池內，已清除」，對一筆
+    使用者從未手動指派過的紀錄捏造了理由。
+
+    修法：新增 ``review_reason``（TEXT，可為 NULL，見
+    ``app/services.py`` 的 ``REVIEW_REASON_*`` 常數：``"low_score"`` /
+    ``"zero_price"`` / ``"prefix_match"`` / ``"location_cleared"``），由
+    ``record_sighting`` / ``resolve_run_locations`` 明確算出並寫入，前端
+    直接顯示對應文案，不再自己猜。
+
+    既有（升級前）資料庫的既有 ``needs_review=1`` 紀錄**不回填**
+    ``review_reason``（維持 NULL）——這批舊資料的 needs_review 可能是低分
+    命中、價格 0、或 M2 的位置被清除任何一種，沒有辦法從現有欄位可靠地
+    回推是哪一種，寧可誠實地留白（前端顯示通用「待確認」文案），也不要
+    用猜測的方式回填一個可能是錯的具體理由——這正是這次要修的問題本身，
+    回填錯的理由沒有意義。"""
+    if "review_reason" not in _column_names(conn, "sightings"):
+        conn.execute("ALTER TABLE sightings ADD COLUMN review_reason TEXT NULL")
+
+
 # 版本號 -> 升級函式。升級到版本 N 的函式負責把資料庫從「版本 N-1 的形狀」
 # 改成「版本 N 的形狀」。
 _MIGRATIONS = {
@@ -252,9 +278,10 @@ _MIGRATIONS = {
     4: _migrate_v4_add_sighting_has_shot,
     5: _migrate_v5_item_location_pools,
     6: _migrate_v6_location_source_and_conflict,
+    7: _migrate_v7_add_sighting_review_reason,
 }
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 def _connect(db_path: PathLike) -> sqlite3.Connection:
@@ -714,13 +741,14 @@ def create_sighting(
     location_presumed: bool = False,
     location_source: Optional[str] = None,
     location_conflict: bool = False,
+    review_reason: Optional[str] = None,
     commit: bool = True,
 ) -> dict[str, Any]:
     conn.execute(
         """INSERT INTO sightings
            (uid, run_id, item_id, raw_text, price, is_requested, recorded_at, source, needs_review, has_shot,
-            location_id, location_presumed, location_source, location_conflict)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            location_id, location_presumed, location_source, location_conflict, review_reason)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             uid,
             run_id,
@@ -736,6 +764,7 @@ def create_sighting(
             1 if location_presumed else 0,
             location_source,
             1 if location_conflict else 0,
+            review_reason,
         ),
     )
     if commit:
@@ -759,6 +788,7 @@ def update_sighting(
         "location_presumed",
         "location_source",
         "location_conflict",
+        "review_reason",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:

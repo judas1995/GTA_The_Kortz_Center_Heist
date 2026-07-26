@@ -118,6 +118,9 @@
     // monitors（M7）
     listMonitors: () => request("GET", "/api/monitors"),
 
+    // HIGH-3：目前選用的 OCR 引擎是否可用的即時訊號，供設定頁顯示。
+    getOcrStatus: () => request("GET", "/api/ocr/status"),
+
     // calibration
     // L11：後端回傳原始 PNG bytes（不再是 base64 JSON），這裡包裝成一個
     // blob URL 給 <img src>/框選 overlay 直接使用；呼叫端負責在用完後

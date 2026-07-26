@@ -13,8 +13,9 @@ def test_export_contains_runs_and_sightings(conn):
     db.end_run(conn, run["id"], "2026-07-25T10:00:00")
 
     payload = services.export_data(conn)
-    # REVIEW-4 L5：schema_version 3 開始額外帶 needs_review / has_shot。
-    assert payload["schema_version"] == 3
+    # REVIEW-4 L5：schema_version 3 開始額外帶 needs_review / has_shot；
+    # MEDIUM-2（第五輪）schema_version 4 開始額外帶 review_reason。
+    assert payload["schema_version"] == 4
     assert len(payload["runs"]) == 1
     exported_run = payload["runs"][0]
     assert exported_run["note"] == "test run"
@@ -24,6 +25,7 @@ def test_export_contains_runs_and_sightings(conn):
     assert exported_run["sightings"][0]["item_name"] == "女公爵"  # C1
     assert exported_run["sightings"][0]["needs_review"] is False
     assert exported_run["sightings"][0]["has_shot"] is False
+    assert exported_run["sightings"][0]["review_reason"] is None
 
 
 def test_import_into_fresh_db_recreates_run_and_sightings(conn, tmp_path):
@@ -45,6 +47,25 @@ def test_import_into_fresh_db_recreates_run_and_sightings(conn, tmp_path):
     sightings = db.list_sightings_by_run(fresh_conn, imported_runs[0]["id"])
     assert len(sightings) == 1
     assert sightings[0]["price"] == 33000
+    fresh_conn.close()
+
+
+def test_export_import_round_trips_review_reason(conn, tmp_path):
+    """MEDIUM-2：review_reason（例如 "zero_price"）要能跨機 round-trip，
+    不像 has_shot 需要以本機檔案系統驗證，這個欄位直接照單全收。"""
+    seed_basic_catalog(conn)
+    run = db.create_run(conn, started_at="2026-07-25T09:00:00", players=1, note="source run")
+    services.record_sighting(conn, raw_name="女公爵", price=0, is_requested=False, source="manual", is_primary=False)
+    db.end_run(conn, run["id"], "2026-07-25T10:00:00")
+    payload = services.export_data(conn)
+    assert payload["runs"][0]["sightings"][0]["review_reason"] == "zero_price"
+
+    fresh_conn = db.get_connection(tmp_path / "fresh.db")
+    seed_basic_catalog(fresh_conn)
+    services.import_data(fresh_conn, payload)
+    imported_run = db.list_runs(fresh_conn)[0]
+    imported_sighting = db.list_sightings_by_run(fresh_conn, imported_run["id"])[0]
+    assert imported_sighting["review_reason"] == "zero_price"
     fresh_conn.close()
 
 

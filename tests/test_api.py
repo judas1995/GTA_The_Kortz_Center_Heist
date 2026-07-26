@@ -1141,6 +1141,8 @@ def test_ocr_sighting_with_zero_price_is_flagged_needs_review(tmp_path):
         ).json()["data"]
         assert zero["price"] == 0
         assert zero["needs_review"] is True
+        # MEDIUM-2：review_reason 明確標成 "zero_price"，不是猜出來的理由。
+        assert zero["review_reason"] == "zero_price"
 
         # 之後同一則通知讀到價格了（去重更新同一筆）-> 待確認自動解除。
         fixed = client.post(
@@ -1150,3 +1152,39 @@ def test_ocr_sighting_with_zero_price_is_flagged_needs_review(tmp_path):
         assert fixed["uid"] == zero["uid"]
         assert fixed["price"] == 107500
         assert fixed["needs_review"] is False
+        assert fixed["review_reason"] is None
+
+
+# ---------------------------------------------------------------------------
+# HIGH-3（Opus 5 review 第五輪）：/api/ocr/status——設定頁需要即時知道目前
+# 選用引擎是否可用，取代原本只能盯主控台視窗的方式。
+# ---------------------------------------------------------------------------
+
+def test_ocr_status_reports_current_engine_and_availability(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        resp = client.get("/api/ocr/status")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["engine"] == "rapidocr"  # 預設引擎
+        assert isinstance(body["available"], bool)
+        assert isinstance(body["message"], str) and body["message"]
+
+
+def test_ocr_status_reflects_saved_engine_setting(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        client.put(
+            "/api/settings",
+            json={
+                "ocr_region": {"x": 0, "y": 0.45, "w": 0.24, "h": 0.52},
+                "sound_enabled": True,
+                "poll_interval": 0.75,
+                "monitor_index": 1,
+                "save_screenshots": True,
+                "ocr_engine": "windows",
+            },
+        )
+        resp = client.get("/api/ocr/status")
+        assert resp.status_code == 200
+        assert resp.json()["engine"] == "windows"

@@ -59,7 +59,7 @@
   ``get_base_dir()``），由程式在執行期自行建立/讀取。
 """
 
-from PyInstaller.utils.hooks import collect_all, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
 datas = [("app/static", "app/static")]
 binaries = []
@@ -74,6 +74,31 @@ for pkg in ("winsdk", "rapidocr_onnxruntime"):
     datas += pkg_datas
     binaries += pkg_binaries
     hiddenimports += pkg_hidden
+
+# CRITICAL-1（Opus 5 review 第五輪）：``zhconv`` 的簡繁對照表
+# （``zhconv/zhcdict.json``）是 package data，用
+# ``pkg_resources.resource_stream`` 在第一次呼叫 ``convert()`` 時才惰性
+# 載入——只把 ``zhconv`` 加進 ``hiddenimports``（見下方 uvicorn 區塊）只會
+# 收 .py 模組，收不到這個 json 檔。PyInstaller 6.6 與
+# pyinstaller-hooks-contrib 都沒有內建的 zhconv hook，實測的後果是：exe
+# 啟動後第一次呼叫 ``app.services.normalize_text`` 時，``zhconv.convert()``
+# 丟 ``FileNotFoundError``（``sys._MEIPASS/zhconv/zhcdict.json`` 不存在），
+# 被 ``normalize_text`` 的 ``except`` 吞掉、靜默退回未轉換文字——RapidOCR
+# 輸出簡體、展品清單是繁體，模糊比對系統性失敗，且完全沒有任何錯誤訊息
+# （上一輪就是這樣被打包驗收漏掉的：那次的驗收路徑
+# ``/api/calibration/test`` 到 parser 就結束，根本到不了比對層，見交付
+# 報告與下面 MEDIUM-5 段落的自我驗證）。修法：明確用 ``collect_data_files``
+# 把 zhconv 的 data files 收進來。
+datas += collect_data_files("zhconv")
+
+# MEDIUM-5：自我驗證，濾/收不到就讓 build 直接失敗，而不是靜默打出一份
+# 缺料的 exe（CRITICAL-1 教訓：這種失效在 build log 裡完全無聲，只有真的
+# 打包後端到端測過比對層才會發現）。
+assert any("zhcdict.json" in d[0] for d in datas), (
+    "collect_data_files('zhconv') 沒有收到 zhcdict.json——"
+    "zhconv 套件安裝可能有異常，或這個版本的 zhconv 改變了 package data 的"
+    "檔案配置，exe 打包出來簡繁正規化會在執行期靜默失敗（見 CRITICAL-1）。"
+)
 
 # 體積控制：opencv-python 附帶的 ffmpeg / videoio DLL 只有影片讀寫需要，
 # rapidocr 只用 cv2 做靜態影像前處理（resize/warp 等），完全用不到——實測
@@ -162,10 +187,24 @@ a = Analysis(
 # hook-cv2 自動加回來、原封不動地出現在最終 exe 裡。因此這裡在 ``Analysis``
 # 物件建立**之後**，對它實際收集到的 ``a.binaries`` 再做一次同樣的過濾，
 # 這是唯一真正有效果的位置。
+_a_binaries_before = len(a.binaries)
 a.binaries = [
     b for b in a.binaries
     if not any(kw in b[0].lower() for kw in _EXCLUDED_BINARY_KEYWORDS)
 ]
+_a_binaries_removed = _a_binaries_before - len(a.binaries)
+
+# MEDIUM-5：這個過濾在 PyInstaller 6.6 上實測濾掉 2 個檔案（兩份
+# opencv_videoio_ffmpeg*.dll）。PyInstaller 升級後如果 hook-cv2 的檔名/路徑
+# 規則改變，這個關鍵字過濾可能悄悄濾不到任何東西——build log 完全正常、
+# 只是 exe 從 108MB 胖回 160MB+，很容易被忽略。用 assert 把「濾不到」變成
+# 立即、明確的 build 失敗，而不是事後才發現體積異常。
+assert _a_binaries_removed >= 2, (
+    f"預期過濾掉至少 2 個 ffmpeg/opencv_videoio 相關檔案，實際只濾掉 "
+    f"{_a_binaries_removed} 個——PyInstaller 版本升級可能改變了 hook-cv2 "
+    "收集到的檔名規則，需要更新 _EXCLUDED_BINARY_KEYWORDS，否則 exe 體積"
+    "會悄悄變大（見 MEDIUM-5）。"
+)
 
 pyz = PYZ(a.pure)
 

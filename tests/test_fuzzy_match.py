@@ -3,6 +3,8 @@
 """
 from __future__ import annotations
 
+import logging
+
 from app import db, services
 
 
@@ -47,6 +49,29 @@ def test_legit_ocr_truncation_still_matches_primary_target(conn):
     assert matched["name"] == "最後的放縱"
 
 
+def test_primary_target_prefix_fallback_is_bounded_by_missing_chars_cap(conn):
+    """MEDIUM-3：主目標的模糊比對也吃到唯一前綴 fallback（沒有 sighting、
+    沒有 needs_review 可以標記複核）。決策：保留（見 app/services.py
+    record_sighting 裡 is_primary 分支上方的說明），理由是 HIGH-1 加的
+    PREFIX_MAX_MISSING_CHARS 上限對主目標與次要目標是同一份實作，即使
+    候選清單通常只有 1~2 筆、唯一性檢查形同虛設，這個上限仍然把「最多能
+    被截掉幾個字」鎖死在 2——這裡驗證：截太多字（超過上限）即使技術上仍是
+    唯一前綴也不會命中，只有截 <= 2 個字的合法漏字（例如 SPEC 記錄的
+    「最後的」->「最後的放縱」）才會命中。"""
+    db.create_item(conn, name="最後的放縱九霄雲外", bag_pct=0.0, type_="primary")
+    primary_items = db.list_items_by_type(conn, "primary")
+
+    # 缺 6 個字（放縱九霄雲外），遠超過上限，不應該命中。
+    assert services.fuzzy_match_item(primary_items, "最後的") is None
+    # 缺 4 個字，仍超過上限，不應該命中。
+    assert services.fuzzy_match_item(primary_items, "最後的放縱") is None
+    # 缺 1 個字（在上限內），仍應該命中——上限保護的是「截太多」，不是
+    # 完全關掉主目標的前綴 fallback。
+    matched = services.fuzzy_match_item(primary_items, "最後的放縱九霄雲")
+    assert matched is not None
+    assert matched["name"] == "最後的放縱九霄雲外"
+
+
 def test_record_sighting_keeps_raw_text_and_needs_review_on_low_score_match(conn):
     """H7 (a)+(c)：命中後仍保留 raw_text（不可回溯的問題），且分數 < 0.9 時
     標記 needs_review=True。"""
@@ -70,6 +95,40 @@ def test_record_sighting_keeps_raw_text_and_needs_review_on_low_score_match(conn
     assert result_unmatched["item_id"] is None
     assert result_unmatched["raw_text"] == "完全沒聽過的展品"
     assert result_unmatched["needs_review"] is False
+
+
+def test_record_sighting_review_reason_low_score(conn):
+    """MEDIUM-2：分數比對命中、分數落在 [FUZZY_THRESHOLD, REVIEW_SCORE_MAX)
+    之間（既有 H7 (c) 的「低信心度自動比對」情境，不是前綴命中、也不是價格
+    為 0）時，review_reason 必須是 "low_score"。"""
+    db.create_run(conn, started_at="2026-07-25T10:00:00")
+    db.create_item(conn, name="金黃土庫曼汗血寶馬", bag_pct=8.0, type_="secondary")
+
+    # 第 4 個字（曼）被 OCR 誤讀成 'X'——中間字誤讀而非尾字截斷，不會觸發
+    # 前綴規則（不是任何展品名稱的前綴），score ≈ 0.889，落在待確認區間。
+    raw = "金黃土庫X汗血寶馬"
+    result = services.record_sighting(
+        conn, raw_name=raw, price=87500, is_requested=False, source="ocr", is_primary=False
+    )
+    assert result is not None
+    assert result["item_id"] is not None
+    assert result["needs_review"] is True
+    assert result["review_reason"] == "low_score"
+
+
+def test_record_sighting_review_reason_zero_price(conn):
+    """MEDIUM-2：價格為 0（OCR 沒讀到那一行）時，review_reason 必須是
+    "zero_price"，即使命中的名稱分數很高（不是低信心度、也不是前綴命中）。"""
+    db.create_run(conn, started_at="2026-07-25T10:00:00")
+    db.create_item(conn, name="女公爵", bag_pct=20.0, type_="secondary")
+
+    result = services.record_sighting(
+        conn, raw_name="女公爵", price=0, is_requested=False, source="ocr", is_primary=False
+    )
+    assert result is not None
+    assert result["item_id"] is not None
+    assert result["needs_review"] is True
+    assert result["review_reason"] == "zero_price"
 
 
 def test_manual_item_assignment_clears_needs_review(tmp_path):
@@ -103,6 +162,8 @@ def test_manual_item_assignment_clears_needs_review(tmp_path):
         body = resp.json()
         assert body["item_id"] == item["id"]
         assert body["needs_review"] is False
+        # MEDIUM-2：review_reason 也要跟著清掉。
+        assert body["review_reason"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +199,46 @@ def test_normalize_text_is_idempotent_on_traditional_text():
         assert "装" not in once and "铭" not in once and "圆" not in once
 
 
+def test_normalize_text_logs_zhconv_failure_only_once_per_state_transition(monkeypatch, caplog):
+    """HIGH-2（Opus 5 review 第五輪）：zhconv 壞掉時（例如打包後資料檔遺失，
+    見 CRITICAL-1），normalize_text 的 except 分支原本每一次呼叫都
+    logger.exception 一次——一次 record_sighting 對每個候選都會呼叫，會在
+    幾秒內把 app.log 灌爆。改成模組層級只在「狀態轉換」時記一次（比照
+    watcher.py 的 settings_failing 寫法）：連續多次失敗只記一次，恢復正常
+    後才會再記一次「恢復」。"""
+    def _boom(text, target):
+        raise RuntimeError("zhcdict.json not found")
+
+    monkeypatch.setattr(services.zhconv, "convert", _boom)
+    # 確保從「正常」狀態開始測試，不受其他測試執行順序影響。刻意用直接賦值
+    # 而不是 monkeypatch.setattr——這個旗標會被 normalize_text 本身在測試
+    # 過程中改動（True），如果透過 monkeypatch 追蹤，下面的 monkeypatch.undo()
+    # 會把它連帶恢復成呼叫前的值，蓋掉 normalize_text 剛設出來的 True，
+    # 讓後半段「恢復正常」的驗證失去意義。
+    services._zhconv_failing = False
+
+    with caplog.at_level(logging.ERROR, logger="app.services"):
+        for _ in range(5):
+            result = services.normalize_text("测试文字")
+            assert result == "测试文字"  # 失敗時退回未轉換文字
+
+    exception_records = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(exception_records) == 1, (
+        f"連續 5 次失敗應該只記錄 1 次錯誤，實際記錄了 {len(exception_records)} 次"
+    )
+    assert services._zhconv_failing is True
+
+    # 恢復正常後：先確認旗標會被清掉，且會記一筆「恢復」的 info log。
+    monkeypatch.undo()
+    with caplog.at_level(logging.INFO, logger="app.services"):
+        caplog.clear()
+        result = services.normalize_text("测试")
+        assert result == services.normalize_text("測試")
+    recovery_records = [r for r in caplog.records if "恢復正常" in r.getMessage()]
+    assert len(recovery_records) == 1
+    assert services._zhconv_failing is False
+
+
 def test_fuzzy_match_hits_traditional_catalog_from_simplified_ocr_text(conn):
     """整合驗證：展品清單是繁體（使用者輸入），OCR 原文是 RapidOCR 實測會
     輸出的簡體字，模糊比對仍必須命中——這是換引擎後最容易整批失效的地方
@@ -170,8 +271,13 @@ def test_fuzzy_match_hits_traditional_catalog_from_simplified_ocr_text(conn):
 # ---------------------------------------------------------------------------
 
 def test_unique_prefix_rescues_known_truncation_cases(conn):
-    """實測 4 個 RapidOCR 尾字截斷漏配案例，score-based 比對過不了門檻，
-    唯一前綴 fallback 應該救回。"""
+    """實測 3 個 RapidOCR 尾字截斷漏配案例（缺字都只有 1 個字），score-based
+    比對過不了門檻，唯一前綴 fallback 應該救回。
+
+    HIGH-1：「生育女」->「生育女神像（金）」（缺 5 個字）不再是這裡驗證的
+    案例——加上 PREFIX_MAX_MISSING_CHARS 上限後，缺字數超過上限的片段
+    正確地不再被前綴規則救回（即使它仍然是唯一前綴），見
+    ``test_unique_prefix_rejects_fragments_exceeding_missing_chars_cap``。"""
     catalog = [
         ("生育女神像（金）", 0.0),
         ("女公爵", 20.0),
@@ -187,7 +293,6 @@ def test_unique_prefix_rescues_known_truncation_cases(conn):
         ("看到我", "看到我嗎"),
         ("螳螂捕", "螳螂捕蟬"),
         ("古董手", "古董手鐲"),
-        ("生育女", "生育女神像（金）"),
     ]
     for raw, expected in rescued_cases:
         matched = services.fuzzy_match_item(items, raw)
@@ -248,9 +353,59 @@ def test_unique_prefix_requires_minimum_length(conn):
         assert matched is None, f"{too_short!r} 長度 < 3，不應該透過前綴規則命中"
 
 
+# ---------------------------------------------------------------------------
+# HIGH-1（Opus 5 review 第五輪）：唯一前綴規則加「被截掉的尾字數上限」
+# （PREFIX_MAX_MISSING_CHARS=2）——SPEC 原本「要求恰好一個候選 -> 對換成
+# 另一個真實存在的同類展品免疫」的安全論證只在「同族展品全都在清單裡」時
+# 成立，清單只建了同族其中一個是使用初期常態。實測：清單只有「裝飾藝術風格
+# 戒指」時，「裝飾藝術風」/「裝飾藝術」這種覆蓋率僅 38%~50% 的片段會被
+# 誤配到「戒指」；「科卡爾」「金黃土」這類 3 字片段也會配到任意長度的展品。
+# ---------------------------------------------------------------------------
+
+def test_unique_prefix_rejects_fragments_exceeding_missing_chars_cap(conn):
+    """即使唯一（清單裡只有一個展品以這個片段開頭），被截掉的尾字數超過
+    PREFIX_MAX_MISSING_CHARS（2）一律拒絕——覆蓋率太低的片段不該被視為
+    「確定是同一個展品被截斷」，而更可能是完全不同的展品/雜訊。"""
+    catalog = [
+        ("科卡爾寶石項圈（丹泉石）", 10.0),
+        ("金黃土庫曼汗血寶馬", 8.0),
+        ("裝飾藝術風格戒指", 15.0),
+        ("古董戒指", 12.0),
+    ]
+    for name, bag_pct in catalog:
+        db.create_item(conn, name=name, bag_pct=bag_pct, type_="secondary")
+    items = db.list_items_by_type(conn, "secondary")
+
+    rejected_fragments = ["科卡爾", "金黃土", "裝飾藝術風", "裝飾藝術"]
+    for raw in rejected_fragments:
+        matched = services.fuzzy_match_item(items, raw)
+        assert matched is None, (
+            f"{raw!r} 覆蓋率過低（缺字數超過上限），不應該透過前綴規則命中，"
+            f"但命中了 {matched}"
+        )
+
+
+def test_unique_prefix_order_matters_uniqueness_before_missing_chars_cap(conn):
+    """HIGH-1：順序關鍵——必須先判斷「是不是唯一前綴」，再套用缺字上限。
+    反過來做（先用缺字上限過濾候選、再判斷剩下的是不是唯一）會製造偽唯一：
+    這裡清單同時有「科卡爾戒指」（缺字在上限內）與「科卡爾寶石項圈（丹泉石）」
+    （缺字遠超過上限）——若先過濾掉後者，會誤以為「科卡爾」只剩一個候選
+    而放行；正確順序下，兩者都以「科卡爾」開頭，屬於模稜兩可，必須直接
+    拒絕，不能因為其中一個之後會被上限刷掉就先偷跑判定唯一。"""
+    db.create_item(conn, name="科卡爾戒指", bag_pct=10.0, type_="secondary")
+    db.create_item(conn, name="科卡爾寶石項圈（丹泉石）", bag_pct=8.0, type_="secondary")
+    items = db.list_items_by_type(conn, "secondary")
+
+    matched = services.fuzzy_match_item(items, "科卡爾")
+    assert matched is None, f"'科卡爾' 對應兩個候選，屬模稜兩可，不應命中，但命中了 {matched}"
+
+
 def test_prefix_match_forces_needs_review(conn):
     """需求決策：前綴命中一律標記 needs_review=True（名稱確實不完整，讓
-    使用者有機會複核），不論算出來的相似度分數落在哪個區間。"""
+    使用者有機會複核），不論算出來的相似度分數落在哪個區間。
+
+    MEDIUM-2：review_reason 應該是 "prefix_match"，不是猜出來的理由（見
+    app/static/js/runs.js 的 MEDIUM-1 修正）。"""
     db.create_run(conn, started_at="2026-07-25T10:00:00")
     db.create_item(conn, name="螳螂捕蟬", bag_pct=8.0, type_="secondary")
 
@@ -261,4 +416,5 @@ def test_prefix_match_forces_needs_review(conn):
     assert result["item_id"] is not None
     assert result["item_name"] == "螳螂捕蟬"
     assert result["needs_review"] is True
+    assert result["review_reason"] == "prefix_match"
     assert result["raw_text"] == "螳螂捕"

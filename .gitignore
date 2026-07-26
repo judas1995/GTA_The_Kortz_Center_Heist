@@ -15,3 +15,6 @@ __pycache__/
 # 編輯器/系統
 .DS_Store
 Thumbs.db
+
+# harness 產生的 git worktree（獨立分支，不應被主工作區當成一般檔案追蹤）
+.claude/worktrees/

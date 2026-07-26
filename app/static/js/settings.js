@@ -13,6 +13,7 @@
     container.innerHTML = "載入中…";
     let settings;
     let monitors = [];
+    let ocrStatus = null;
     try {
       settings = await App.api.getSettings();
     } catch (e) {
@@ -25,11 +26,19 @@
     } catch (e) {
       monitors = []; // 列不出螢幕清單不該擋住整個設定頁
     }
+    try {
+      // HIGH-3：即時顯示目前選用引擎是否可用，不必再靠使用者自己盯主控台
+      // 視窗的啟動訊息——列不出來（例如太舊的後端版本沒有這個端點）不該
+      // 擋住整個設定頁。
+      ocrStatus = await App.api.getOcrStatus();
+    } catch (e) {
+      ocrStatus = null;
+    }
     container.innerHTML = "";
-    container.appendChild(renderForm(settings, monitors));
+    container.appendChild(renderForm(settings, monitors, ocrStatus));
   }
 
-  function renderForm(settings, monitors) {
+  function renderForm(settings, monitors, ocrStatus) {
     const region = Object.assign({ x: 0, y: 0.45, w: 0.24, h: 0.52 }, settings.ocr_region || {});
 
     const xInput = ui.el("input", { type: "number", step: "0.01", min: "0", max: "1", value: region.x });
@@ -222,19 +231,33 @@
       },
     }, ["重新套用 preset.json"]);
 
+    // HIGH-3：目前選用引擎的即時可用性徽章——main.py 現在無條件啟動
+    // watcher（見 launch_after_ready 的說明），watcher 每一圈都會重讀
+    // ocr_engine，所以「切換後下一次輪詢即生效」對兩個方向都是真的，這裡
+    // 的文案不再需要「請重新啟動本工具」這種但書。
+    let ocrStatusBadge;
+    if (ocrStatus == null) {
+      ocrStatusBadge = ui.el("div", { class: "text-dim", style: "font-size:12px;" }, ["（無法取得目前引擎狀態）"]);
+    } else if (ocrStatus.available) {
+      ocrStatusBadge = ui.el("div", { class: "badge badge-good", style: "font-size:12px;" }, ["✓ 目前引擎可用：" + ocrStatus.message]);
+    } else {
+      ocrStatusBadge = ui.el("div", { class: "warn-box", style: "font-size:12px;" }, ["⚠ 目前選用的引擎不可用：" + ocrStatus.message]);
+    }
+
     return ui.el("div", {}, [
       ui.el("h2", { class: "section-title" }, ["OCR 引擎"]),
       ui.el("div", { class: "card" }, [
         ui.el("div", { class: "run-fields", style: "margin-bottom:8px;" }, [
           ui.el("label", { class: "field" }, ["引擎", engineSelect]),
         ]),
-        ui.el("div", { class: "text-dim", style: "font-size:12px; line-height:1.6;" }, [
+        ocrStatusBadge,
+        ui.el("div", { class: "text-dim", style: "font-size:12px; line-height:1.6; margin-top:6px;" }, [
           "RapidOCR：預設、推薦。內建中文模型，不需要另外安裝語言包；對遊戲畫面" +
           "常見的「內部用較低解析度算圖、放大輸出」情境辨識效果較好。" +
           "Windows 內建 OCR：作業系統自帶，但需要另外安裝繁體中文語言包" +
           "（見說明文件），且對低解析度畫面辨識效果較差——僅建議在 RapidOCR" +
           "初始化失敗（例如非常舊的 CPU）時當作備援切換。切換後請按「儲存設定」，" +
-          "下一次 OCR 輪詢即會套用新引擎。",
+          "下一次 OCR 輪詢即會套用新引擎，不需要重新啟動本工具。",
         ]),
       ]),
       ui.el("h2", { class: "section-title" }, ["OCR 擷取區域校準"]),

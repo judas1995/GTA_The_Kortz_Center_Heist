@@ -168,6 +168,12 @@ class ExportSighting(BaseModel):
     # （見 services.import_data 的說明，一律以本機實際檔案系統為準）。
     needs_review: bool = False
     has_shot: bool = False
+    # v4（MEDIUM-2）：round-trip「這筆 needs_review 是哪一種理由」
+    # （見 app/services.py 的 REVIEW_REASON_* 常數），跨機合併時不遺失這個
+    # 訊號。舊格式（v3 以前）匯出檔沒有這個欄位，預設 None——匯入端一律照單
+    # 全收（不像 has_shot 需要以本機檔案系統為準做驗證），review_reason 本身
+    # 沒有跨機安全性疑慮。
+    review_reason: Optional[str] = None
 
 
 class ExportRun(BaseModel):

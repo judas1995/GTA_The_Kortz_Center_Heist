@@ -350,7 +350,11 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
 
         if "item_id" in fields:
             # 使用者手動指派/更正展品：視為已人工確認，清掉 needs_review 標記。
+            # MEDIUM-2：review_reason 也要跟著清掉（否則會留著一個「理由」
+            # 卻對應一個 needs_review=False 的紀錄，前端雖然不會顯示，但
+            # DB 裡的資料語意會不一致）。
             fields["needs_review"] = False
+            fields["review_reason"] = None
             # 增補（共用輪換池）：展品變了，舊的位置候選集合可能整個不一樣
             # ——除非這次請求同時也帶了新的 location_id（用新展品的候選池
             # 驗證，見下方），否則重置成「待指派」，交回 resolve_run_locations
@@ -392,6 +396,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
                 fields["location_presumed"] = False
                 fields["location_source"] = "manual"
                 fields["needs_review"] = False
+                fields["review_reason"] = None  # MEDIUM-2：同上，一併清掉理由
 
         db.update_sighting(conn, uid, **fields)
 
@@ -434,13 +439,15 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
 
         run_id = a["run_id"]
         try:
+            # MEDIUM-2：對調也是使用者明確意志，一併清掉 review_reason
+            # （理由同上面 PUT /api/sightings/{uid} 的說明）。
             db.update_sighting(
                 conn, a["uid"], location_id=b["location_id"], location_presumed=False,
-                location_source="manual", needs_review=False, commit=False,
+                location_source="manual", needs_review=False, review_reason=None, commit=False,
             )
             db.update_sighting(
                 conn, b["uid"], location_id=a["location_id"], location_presumed=False,
-                location_source="manual", needs_review=False, commit=False,
+                location_source="manual", needs_review=False, review_reason=None, commit=False,
             )
         except Exception:
             conn.rollback()
@@ -716,6 +723,24 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
     # -----------------------------------------------------------------
     # calibration / monitors
     # -----------------------------------------------------------------
+
+    @app.get("/api/ocr/status")
+    def ocr_status():
+        """HIGH-3（Opus 5 review 第五輪）：設定頁需要一個「目前選用的引擎
+        實際可不可用」的即時訊號。背景：main.py 啟動時只算一次
+        ``ocr_available``，且原本只有可用時才會呼叫 ``start_watcher``——
+        RapidOCR 起不來時 watcher 執行緒從頭到尾沒被建立，使用者照設定頁的
+        文案「切回 Windows 引擎、下一次輪詢即生效」操作也沒有用（根本沒有
+        輪詢在跑）。修法見 main.py：改成無條件呼叫 start_watcher（watcher
+        本身就有 per-frame 的 ocr_failing 節流，失敗不會讓迴圈掛掉或洗版
+        log），這樣「下一次輪詢即生效」對兩個方向都是真的（watcher.py 每圈
+        重讀 settings 的 ocr_engine）。這個端點讓設定頁能即時顯示「目前選用
+        的引擎現在到底能不能動」，不必再靠使用者自己盯主控台視窗的啟動
+        訊息。"""
+        settings = config.load_settings(base_dir)
+        engine_name = settings.get("ocr_engine", config.DEFAULT_SETTINGS["ocr_engine"])
+        available, message = ocr_engine.is_ocr_available(engine_name=engine_name)
+        return {"engine": engine_name, "available": available, "message": message}
 
     @app.get("/api/monitors")
     def list_monitors():

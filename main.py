@@ -3,12 +3,14 @@
 雙擊執行（或 ``python main.py``）流程：
 
 1. 印出繁中 banner。
-2. 檢查繁體中文 Windows OCR 語言套件是否可用；不可用時印出安裝指引，
-   但仍繼續啟動（此時只能用手動模式，網頁 UI 本身完全可用）。
+2. 檢查目前選用的 OCR 引擎是否可用；不可用時印出安裝指引，但仍繼續啟動
+   （此時只能用手動模式，網頁 UI 本身完全可用）。同時做一次 zhconv 簡繁
+   正規化的 smoke test（HIGH-2），失敗一樣印出明確警告。
 3. 找一個可用的 port（預設 8765，被占用就往上找）。
 4. 啟動 uvicorn（``app.api:app``）。
-5. 等後端就緒後用預設瀏覽器開啟 UI；若 OCR 可用就啟動背景 OCR 監看
-   （``app.ocr.start_watcher``）。
+5. 等後端就緒後用預設瀏覽器開啟 UI，並**無條件**啟動背景 OCR 監看
+   （``app.ocr.start_watcher``，HIGH-3：即使目前引擎不可用也啟動，這樣
+   使用者到設定頁切換引擎才會真的立即生效，見 launch_after_ready 的說明）。
 6. Ctrl+C（或關閉視窗）即結束工具。
 
 打包成 exe 後，``app/config.py`` 的 ``get_base_dir()`` 會偵測
@@ -164,6 +166,50 @@ def check_ocr() -> bool:
     return False
 
 
+def check_zhconv() -> bool:
+    """HIGH-2（Opus 5 review 第五輪）啟動時的簡繁正規化 smoke test。
+
+    背景：``app/services.normalize_text`` 用 ``zhconv.convert()`` 把 OCR
+    原文與展品清單統一轉繁體再比對——這是模糊比對能跨簡繁命中的前提
+    （RapidOCR 用簡體模型，即使畫面顯示繁體仍會輸出大量簡體字）。
+    ``zhconv`` 的簡繁對照表是套件內的 package data，惰性載入；如果打包
+    設定沒有正確收進這份資料（見 CRITICAL-1 / build.spec 的說明），
+    ``zhconv.convert()`` 會在第一次呼叫時丟例外，``normalize_text`` 的
+    ``except`` 會吞掉它、靜默退回未轉換文字——後果是模糊比對系統性失敗，
+    但完全沒有任何使用者可見的訊號，只會看到「OCR 明明讀對了卻都不比對」。
+
+    這裡在啟動時就用一個已知的簡體字串跑一次真正的轉換，失敗就比照 OCR
+    不可用的做法，印出明確、吵鬧的中文警告——「吵鬧地壞掉，而不是靜默
+    退化」（HIGH-2 的核心原則）。不會中斷啟動：跟 OCR 不可用一樣，網頁 UI
+    本身、手動輸入的展品/場次管理完全不受影響，只有 OCR 自動比對這個功能
+    會退化。
+    """
+    try:
+        import zhconv
+
+        converted = zhconv.convert("测试", "zh-hant")
+    except Exception as exc:  # noqa: BLE001 - 任何例外都視為簡繁正規化不可用
+        _safe_print("[簡繁正規化] 初始化檢查失敗，OCR 模糊比對可能會系統性失敗！")
+        _safe_print("[簡繁正規化] 這通常代表 zhconv 套件的簡繁對照表資料檔遺失或損壞")
+        _safe_print("[簡繁正規化] （若你是從原始碼執行，請確認 pip 有正確安裝 zhconv；")
+        _safe_print("[簡繁正規化] 　若這是打包後的 exe，請回報給開發者，這是打包設定的問題）。")
+        _safe_print(f"[簡繁正規化] 詳細錯誤：{exc}")
+        _safe_print()
+        return False
+    if converted != "測試":
+        # 轉換沒有丟例外，但結果不是預期的繁體——理論上不會發生（zhconv 對
+        # 這個測試字串的轉換是穩定的），但既然要做 smoke test，就順便把
+        # 這種「跑起來但結果不對」的異常情況也攔下來，而不是只檢查有沒有
+        # 丟例外。
+        _safe_print(
+            f"[簡繁正規化] 初始化檢查結果異常（'测试' 轉換成 {converted!r}，"
+            "預期 '測試'），OCR 模糊比對可能不穩定，請回報給開發者。"
+        )
+        _safe_print()
+        return False
+    return True
+
+
 def find_free_port(start: int = DEFAULT_PORT, tries: int = 200) -> int:
     for port in range(start, start + tries):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -188,7 +234,25 @@ def wait_for_server(port: int, timeout: float = 20.0) -> bool:
 
 
 def launch_after_ready(port: int, ocr_available: bool) -> None:
-    """背景執行緒：等後端就緒後開瀏覽器、啟動 OCR watcher（若可用）。"""
+    """背景執行緒：等後端就緒後開瀏覽器、啟動 OCR watcher。
+
+    HIGH-3（Opus 5 review 第五輪）：以前這裡只在 ``ocr_available``（啟動時
+    算一次）為真時才呼叫 ``start_watcher``——RapidOCR 初始化失敗時，watcher
+    執行緒從頭到尾沒被建立，使用者照設定頁的指引「切回 Windows 引擎、下一
+    次輪詢即生效」操作完全無效（根本沒有輪詢在跑），而且設定頁沒有任何
+    訊號告訴使用者這件事。
+
+    修法（reviewer 建議的較完整做法）：無條件呼叫 ``start_watcher``——
+    watcher.py 的迴圈本身就有 per-frame 的 ``ocr_failing`` 節流（同類錯誤
+    只在狀態轉換時記一次，不會洗版 log 或讓迴圈掛掉），且每一圈都會重讀
+    settings 的 ``ocr_engine``（見 watcher.py:183），所以：
+    - 目前引擎不可用：watcher 照樣啟動，每圈呼叫 OCR 失敗、記一次 log、
+      安靜跳過這一畫格繼續下一圈——之後使用者到設定頁切換引擎，下一次
+      輪詢**真的**會生效，不需要重啟程式。
+    - 目前引擎可用：行為與原本完全相同。
+    ``/api/ocr/status``（見 app/api.py）讓設定頁能即時顯示目前選用引擎的
+    可用性，取代原本只能盯主控台視窗的方式。
+    """
     if not wait_for_server(port):
         _safe_print("[啟動] 等待後端伺服器就緒逾時，請手動開啟瀏覽器：")
         _safe_print(f"        http://{HOST}:{port}/")
@@ -201,15 +265,20 @@ def launch_after_ready(port: int, ocr_available: bool) -> None:
     except Exception as exc:  # noqa: BLE001 - 開瀏覽器失敗不該讓工具掛掉
         _safe_print(f"[啟動] 自動開啟瀏覽器失敗，請手動開啟上面的網址（{exc}）")
 
-    if ocr_available:
-        try:
-            from app.ocr import start_watcher
+    try:
+        from app.ocr import start_watcher
 
-            start_watcher(port)
+        start_watcher(port)
+        if ocr_available:
             _safe_print("[OCR] 背景監看已啟動，遊戲內偵察提示會自動記錄。")
-        except Exception as exc:  # noqa: BLE001 - watcher 啟動失敗不該讓 UI 掛掉
-            _safe_print(f"[OCR] 啟動背景監看失敗，將以手動模式繼續（{exc}）")
-    else:
+        else:
+            _safe_print(
+                "[OCR] 背景監看已啟動，但目前選用的引擎尚不可用——"
+                "偵察提示暫時不會被記錄，直到你在「設定」頁切換到可用的引擎"
+                "（切換後下一次輪詢即生效，不需要重啟本工具）。"
+            )
+    except Exception as exc:  # noqa: BLE001 - watcher 啟動失敗不該讓 UI 掛掉
+        _safe_print(f"[OCR] 啟動背景監看失敗，將以手動模式繼續（{exc}）")
         _safe_print("[OCR] 手動模式：請自行在「場次頁」新增偵察紀錄。")
 
 
@@ -234,6 +303,7 @@ def main() -> int:
         return 1
 
     ocr_available = check_ocr()
+    check_zhconv()
 
     try:
         port = find_free_port()

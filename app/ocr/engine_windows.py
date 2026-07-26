@@ -43,6 +43,11 @@ __all__ = [
     "is_ocr_available",
     "recognize",
     "recognize_async",
+    # L5（Opus 5 review 第五輪）：resolution_warning 原本沒被列在 __all__
+    # 裡（雖然靠 app/ocr/engine.py 用 getattr 式的屬性存取仍然能動，但
+    # `from app.ocr.engine_windows import *` 或工具檢查 __all__ 完整性時
+    # 會被誤以為這不是對外介面的一部分）。
+    "resolution_warning",
 ]
 
 # 依序嘗試的語言標籤：zh-Hant 在本機（Win10 中文環境）已驗證可直接

@@ -401,3 +401,96 @@ def test_fresh_db_v6_schema_has_location_source_and_conflict_columns(tmp_path):
         assert "location_conflict" in cols
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Opus 5 review 第五輪（MEDIUM-1/MEDIUM-2）v6 -> v7：review_reason 新欄位
+# ---------------------------------------------------------------------------
+
+def _make_v6_db(path) -> None:
+    """建立一份「v6（REVIEW-4 修復完成，review_reason 上線之前）」的舊資料
+    庫：sightings 有 location_source/location_conflict，但沒有
+    review_reason 欄位；有一筆既有的 needs_review=1 紀錄（模擬既有使用者
+    已經有一些「待確認」的紀錄，但那是升級前的資料，沒有 review_reason
+    可以回推）。"""
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    conn.executescript(OLD_SCHEMA_SQL)
+    conn.execute("ALTER TABLE sightings ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0")
+    conn.execute("ALTER TABLE sightings ADD COLUMN has_shot INTEGER NOT NULL DEFAULT 0")
+    conn.execute("ALTER TABLE runs ADD COLUMN uid TEXT")
+    conn.execute("UPDATE runs SET uid = 'legacy-run-uid'")
+    conn.execute("CREATE UNIQUE INDEX idx_runs_uid ON runs(uid)")
+    conn.execute("ALTER TABLE sightings ADD COLUMN location_id INTEGER NULL REFERENCES locations(id)")
+    conn.execute("ALTER TABLE sightings ADD COLUMN location_presumed INTEGER NOT NULL DEFAULT 0")
+    conn.execute("ALTER TABLE sightings ADD COLUMN location_source TEXT NULL")
+    conn.execute("ALTER TABLE sightings ADD COLUMN location_conflict INTEGER NOT NULL DEFAULT 0")
+
+    conn.execute(
+        "CREATE TABLE item_locations (item_id INTEGER NOT NULL, location_id INTEGER NOT NULL, "
+        "PRIMARY KEY (item_id, location_id))"
+    )
+    conn.execute("INSERT INTO locations (name, floor, x, y) VALUES ('A1', 'B1F', 0.1, 0.2)")
+    conn.execute("INSERT INTO items (name, bag_pct, type) VALUES ('女公爵', 20.0, 'secondary')")
+    conn.execute("INSERT INTO item_locations (item_id, location_id) VALUES (1, 1)")
+    conn.execute(
+        "INSERT INTO runs (started_at, primary_name, players, note, uid) "
+        "VALUES ('2026-07-01T10:00:00', '舊資料場次', 2, '備份測試', 'legacy-run-uid')"
+    )
+    # 既有的一筆「待確認」紀錄——升級前沒有 review_reason 這個概念。
+    conn.execute(
+        """INSERT INTO sightings
+           (uid, run_id, item_id, raw_text, price, is_requested, recorded_at, source,
+            needs_review, has_shot, location_id, location_presumed, location_source, location_conflict)
+           VALUES ('old-uid-needs-review', 1, 1, '', 0, 0, '2026-07-01T10:05:00', 'ocr', 1, 0, 1, 0, 'manual', 0)"""
+    )
+    conn.commit()
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+    conn.close()
+
+
+def test_v6_to_v7_adds_review_reason_column_without_guessing_existing_data(tmp_path):
+    """MEDIUM-2：既有（升級前）needs_review=1 的紀錄沒有辦法可靠回推是哪一種
+    理由（低分命中／價格 0／前綴命中／位置被清除都可能），升級時 review_reason
+    應該維持 NULL，不做猜測性的回填——寧可前端顯示通用「待確認」文案，也
+    不要用可能是錯的具體理由。"""
+    db_path = tmp_path / "v6_to_v7.db"
+    _make_v6_db(db_path)
+
+    conn = db.get_connection(db_path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(sightings)").fetchall()}
+        assert "review_reason" in cols
+
+        s = db.get_sighting(conn, "old-uid-needs-review")
+        assert s["needs_review"] == 1
+        assert s["review_reason"] is None
+    finally:
+        conn.close()
+
+
+def test_v6_to_v7_migration_is_idempotent_on_reopen(tmp_path):
+    db_path = tmp_path / "v6_to_v7_twice.db"
+    _make_v6_db(db_path)
+
+    conn1 = db.get_connection(db_path)
+    conn1.close()
+
+    conn2 = db.get_connection(db_path)
+    try:
+        assert conn2.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+        s = db.get_sighting(conn2, "old-uid-needs-review")
+        assert s["review_reason"] is None
+    finally:
+        conn2.close()
+
+
+def test_fresh_db_v7_schema_has_review_reason_column(tmp_path):
+    conn = db.get_connection(tmp_path / "fresh_v7.db")
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(sightings)").fetchall()}
+        assert "review_reason" in cols
+    finally:
+        conn.close()
