@@ -28,19 +28,34 @@
 判讀，不是 OCR 輸出當答案），价格/is_primary/is_requested 要求完全相等，
 名稱用 ``app.services.normalize_text``（含簡繁正規化）比較。這代表：
 
-- 這個腳本會**如實**印出 RapidOCR 目前的真實表現，包含它的已知弱點——
-  實測 RapidOCR 對某些筆畫複雜/生僻字（蟬、鞦韆、蕩、記、寶→實、風→鳳等）
-  在**行尾或行中**偶爾會漏字或讀成形近字，即使在清晰的 1440p 原生畫面上
-  也會發生（不是解析度造成的，同一批人工參數調整——upscale／unclip_ratio
-  ／box_thresh／limit_side_len——都測過，無法穩定修正，判斷是這顆輕量中文
-  辨識模型本身對這些字的訓練資料較少）。這跟舊版已經存在的「主目標.jpg
-  的『最後的放縱』漏字是已知可接受」是同一種性質的落差，這裡比照辦理：
-  期望值仍然填「畫面上真正的完整名稱」，該案例照實顯示 FAIL，並在下面用
-  註解標明已知原因，而不是把期望值改成「OCR 讀到什麼就填什麼」自欺欺人。
-- **價格才是這次換引擎最主要要解決的問題**（實戰回報是價格讀錯，不是名稱
+- 這個腳本會**如實**印出目前引擎的真實表現，包含它的已知弱點。
+- **價格才是換引擎最主要要解決的問題**（實戰回報是價格讀錯，不是名稱
   美觀與否），因此除了逐案例的嚴格 PASS/FAIL，`main()` 額外統計「價格
   獨立準確率」（忽略名稱是否完全相符）——這個數字才是「720p 還記不記得到
   東西」這個原始問題的直接答案。
+
+增補（rec 模型換代為 PP-OCRv6_rec_small）：換掉 RapidOCR 套件內建、字典只有
+6623 字的 ``ch_PP-OCRv4_rec`` 之後（見 SPEC.md 增補章節「PP-OCRv6」小節），
+上一版這裡記錄的一大批「已知限制」（看到我~~嗎~~、螳螂捕~~蟬~~、古董手
+~~鐲~~、最後的放~~縱~~、生育女~~神像（金）~~、裝飾藝~~術風~~格戒指、
+海藍~~寶~~石→實、裝飾藝術~~風~~格頭環→鳳……）**幾乎全部消失**——這些字
+其實都在 PP-OCRv6 的 18708 字字典裡，v4 讀不出來單純是字典缺字，不是什麼
+「輕量模型對生僻字訓練不足」的模型能力限制（上一版這個判斷是錯的，這裡
+修正）。實測 1440p 組從 5/8 提升到 7/8、720p 組從 2/8 提升到 7/8（嚴格
+字串比對），端到端展品命中率從 25/30 提升到 29/30（見下方
+``hit_rate_group``/``main`` 的統計）。
+
+目前僅剩兩個真實案例仍會誤讀（都是**單字被讀成另一個形近字**，不是缺字
+截斷，字典擴充天生救不了這種——只能靠 rec 模型本身對這兩個字的辨識力）：
+
+- 1440p 唯一殘留：``金庫內次要目標.jpg`` 的「淫蕩鞦韆六九號」，「韆」被讀成
+  形近的「鞬」（讀成「淫蕩鞦鞬六九號」），相似度 0.857，低於 0.88 門檻，
+  也不符合前綴規則的定義（不是尾字截斷，是中間單字替換），落到未比對，
+  由使用者手動指派。
+- 720p 唯一殘留：``example_720_5.jpg`` 的「科卡爾寶石項圈（丹泉石）」，
+  「爾」被讀成形近的「厕」（讀成「科卡厕寶石项圈（丹泉石）」），相似度
+  0.917，仍然 **高於** 0.88 門檻，展品模糊比對照樣命中，只有這裡的嚴格
+  字串比對會顯示 FAIL。
 
 用法：
     python scripts/test_ocr_images.py
@@ -86,10 +101,9 @@ CASES_1440P: list[tuple[str, list[dict[str, Any]]]] = [
     ]),
     ("example_3.jpg", [
         {"name": "女公爵", "price": 107500, "is_primary": False, "is_requested": False},
-        # 已知限制：RapidOCR 實測會漏讀這行尾字「嗎」（讀成「看到我」），
-        # 即使這個字完整清楚地落在裁切圖內、單獨餵給 rec 模型也一樣漏——
-        # 判斷是 rec 模型本身的解碼限制，跟裁切範圍/放大倍率無關（已測試
-        # unclip_ratio/box_thresh/limit_side_len/upscale 皆無改善）。
+        # PP-OCRv6 換代後：v4 字典缺「嗎」字、每次都會漏讀成「看到我」，
+        # v6 字典收了這個字，現在完整讀出「看到我嗎」（見檔案頂端「rec 模型
+        # 換代」說明）。
         {"name": "看到我嗎", "price": 120000, "is_primary": False, "is_requested": False},
     ]),
     ("example_4.jpg", [
@@ -109,17 +123,21 @@ CASES_1440P: list[tuple[str, list[dict[str, Any]]]] = [
         {"name": "滾！", "price": 120000, "is_primary": False, "is_requested": False},
     ]),
     ("主目標.jpg", [
-        # 已知限制：跟 example_3 的「嗎」同一種模式——單行不換行的名稱尾字
-        # 「蟬」被漏讀（讀成「螳螂捕」）。
+        # PP-OCRv6 換代後：v4 字典缺「蟬」字、每次都會漏讀成「螳螂捕」，
+        # v6 字典收了這個字，現在完整讀出「螳螂捕蟬」。
         {"name": "螳螂捕蟬", "price": 92500, "is_primary": False, "is_requested": False},
-        # 已知可接受（沿用舊版既有結論，Windows OCR 與 RapidOCR 都一樣）：
-        # 主要目標名稱漏讀尾字「縱」，讀成「最後的放」。
+        # PP-OCRv6 換代後：v4 字典缺「縱」字、每次都會漏讀成「最後的放」
+        # （舊版 SPEC 把這個誤判成「跟解析度/模型能力無關的已知可接受落差」，
+        # 其實也是同一種字典缺字問題），v6 現在完整讀出「最後的放縱」。
         {"name": "最後的放縱", "price": None, "is_primary": True, "is_requested": False},
     ]),
     ("金庫內次要目標.jpg", [
-        # 已知限制：名稱裡的「蕩」「鞦」「韆」三個生僻字整段漏讀/讀成雜訊
-        # （只留下「淫」+ 換行後的「六九號」），是目前實測最嚴重的一個
-        # RapidOCR 名稱辨識案例——但價格 80000 仍然完全正確。
+        # 已知限制（v6 仍殘留的**唯一** 1440p 案例，見檔案頂端說明）：
+        # 「韆」被讀成形近字「鞬」（讀成「淫蕩鞦鞬六九號」），是單字形近誤讀，
+        # 不是字典缺字截斷——v6 字典其實收了「蕩」「鞦」「韆」這三個字（舊版
+        # 誤以為是整段缺字漏讀，換模型後才發現其實模型認得這些字，只是這裡
+        # 認錯了其中一個），前綴規則救不了（不是尾字截斷），落到未比對；
+        # 價格 80000 仍然完全正確。
         {"name": "淫蕩鞦韆六九號", "price": 80000, "is_primary": False, "is_requested": False},
     ]),
 ]
@@ -136,35 +154,43 @@ CASES_1440P: list[tuple[str, list[dict[str, Any]]]] = [
 CASES_720P: list[tuple[str, list[dict[str, Any]]]] = [
     ("example_720_1.jpg", [
         {"name": "科卡爾戒指", "price": 35000, "is_primary": False, "is_requested": False},
-        # 已知限制：單行不換行名稱的尾字漏讀模式（同 example_3 的「嗎」）
-        # ——「鐲」被漏讀，讀成「古董手」。
+        # PP-OCRv6 換代後：v4 字典缺「鐲」字、每次都會漏讀成「古董手」，
+        # v6 現在完整讀出「古董手鐲」（OCR 原文常見簡體「镯」，
+        # normalize_text 的 zhconv 簡繁正規化轉回「鐲」後與期望值相符）。
         {"name": "古董手鐲", "price": 33000, "is_primary": False, "is_requested": False},
     ]),
     ("example_720_2.jpg", [
-        # 已知限制：換行後第二段「風」被誤讀成「圆」、且漏掉「術」，讀成
-        # 「装饰藝圆格戒指」。
+        # PP-OCRv6 換代後：v4 每次都會把「風」誤讀成「圆」且漏「術」，
+        # v6 現在完整讀出「裝飾藝術風格戒指」。
         {"name": "裝飾藝術風格戒指", "price": 34000, "is_primary": False, "is_requested": False},
         {"name": "古董戒指", "price": 31000, "is_primary": False, "is_requested": False},
     ]),
     ("example_720_3.jpg", [
         {"name": "拜占庭圓耳環", "price": 33000, "is_primary": False, "is_requested": False},
-        # 已知限制：漏讀「記」，讀成「铭永生（紫水晶）」；is_requested（金色）
-        # 偵測仍正確為 True。
+        # PP-OCRv6 換代後：v4 字典缺「記」字、每次都會漏讀成「铭永生
+        # （紫水晶）」，v6 現在完整讀出「銘記永生（紫水晶）」；is_requested
+        # （金色）偵測維持正確為 True。
         {"name": "銘記永生（紫水晶）", "price": 87500, "is_primary": False, "is_requested": True},
     ]),
     ("example_720_4.jpg", [
         {"name": "施法的科卡爾彩蛋", "price": 52000, "is_primary": False, "is_requested": False},
-        # 已知限制：「寶」被讀成形近的「實」，讀成「海蓝實石」。
+        # PP-OCRv6 換代後：v4 每次都會把「寶」誤讀成形近的「實」，v6 現在
+        # 完整讀出「海藍寶石」。
         {"name": "海藍寶石", "price": 105000, "is_primary": False, "is_requested": False},
     ]),
     ("example_720_5.jpg", [
         {"name": "金黃土庫曼汗血寶馬", "price": 87500, "is_primary": False, "is_requested": False},
+        # 已知限制（v6 仍殘留的**唯一** 720p 嚴格比對落差，見檔案頂端
+        # 說明）：「爾」被讀成形近字「厕」（讀成「科卡厕寶石项圈（丹泉石）」），
+        # 相似度 0.917 仍高於 0.88 門檻，展品模糊比對照樣命中（端到端命中率
+        # 不受影響），只有這裡的嚴格字串比對會顯示 FAIL。
         {"name": "科卡爾寶石項圈（丹泉石）", "price": 97500, "is_primary": False, "is_requested": False},
     ]),
     ("example_720_6.jpg", [
         {"name": "依線行事", "price": 152500, "is_primary": False, "is_requested": False},
         {"name": "生育女神像（金）", "price": 76000, "is_primary": False, "is_requested": False},
-        # 已知限制：跟 example_720_4 同樣的「寶」->「實」誤讀。
+        # PP-OCRv6 換代後：跟 example_720_4 同樣的「寶」誤讀已修正，v6 現在
+        # 完整讀出「海藍寶石」。
         {"name": "海藍寶石", "price": 105000, "is_primary": False, "is_requested": False},
     ]),
     ("example_720_7.jpg", [
@@ -172,7 +198,8 @@ CASES_720P: list[tuple[str, list[dict[str, Any]]]] = [
         {"name": "滾！", "price": 115000, "is_primary": False, "is_requested": False},
     ]),
     ("example_720_8.jpg", [
-        # 已知限制：「風」被誤讀成形近的「鳳」，讀成「装飾藝術凤格頭環」。
+        # PP-OCRv6 換代後：v4 每次都會把「風」誤讀成形近的「鳳」，v6 現在
+        # 完整讀出「裝飾藝術風格頭環」。
         {"name": "裝飾藝術風格頭環", "price": 51000, "is_primary": False, "is_requested": False},
     ]),
 ]
@@ -291,6 +318,12 @@ SECONDARY_CATALOG: list[dict[str, Any]] = [
 PRIMARY_CATALOG: list[dict[str, Any]] = [{"id": 1, "name": "最後的放縱"}]
 
 
+# MEDIUM-2（Opus 5 第六輪 review）：唯一前綴 fallback 在 PP-OCRv6 之後已經
+# 不再觸發（30 筆樣本 0 次）。把觸發次數印出來，讓它的「存活狀態」每次跑都
+# 可見——否則它悄悄壞掉或悄悄變成必要，都不會有人發現。
+PREFIX_HITS: list[str] = []
+
+
 def hit_rate_group(
     cases: list[tuple[str, list[dict[str, Any]]]], label: str, engine_name: str = "rapidocr"
 ) -> tuple[int, int, list[str]]:
@@ -314,6 +347,8 @@ def hit_rate_group(
             act = actual[i]
             catalog = PRIMARY_CATALOG if exp["is_primary"] else SECONDARY_CATALOG
             matched, score, via_prefix = services.fuzzy_match_item_detailed(catalog, act["name"])
+            if via_prefix:
+                PREFIX_HITS.append(f"{name} [{i}] {act['name']!r} -> {matched['name']!r}")
             got_name = matched["name"] if matched is not None else None
             ok = got_name == exp["name"]
             hit += int(ok)
@@ -368,23 +403,31 @@ def main() -> int:
     )
     print(
         "嚴格比對（名稱/價格/is_primary/is_requested 全部相符）沒有 8/8 不代表引擎不合格——"
-        "上面已知限制註解列出的案例全部都是「名稱有 1 個字漏讀/讀成形近字」，"
-        "價格本身在兩組全部 16 個通知裡都是 100% 正確（這正是換引擎要解決的原始問題："
-        "使用者實戰回報 720p 價格幾乎全錯，例如 52000 讀成 5208、107500 讀成 10758）。"
-        "名稱有落差時，展品模糊比對可能落到 needs_review 或完全不命中，"
-        "使用者可以用佐證截圖 + 手動指派修正，跟舊版「最後的放縱」漏字是同一種已知取捨。"
+        "PP-OCRv6 換代後（見檔案頂端「rec 模型換代」說明），兩組僅各剩 1 個已知案例"
+        "（金庫內次要目標.jpg 的「韆」→「鞬」、example_720_5.jpg 的「爾」→「厕」），"
+        "都是單字被讀成形近字，不是字典缺字截斷。價格本身在兩組全部 16 個通知裡都是"
+        "100% 正確（這正是換引擎要解決的原始問題：使用者實戰回報 720p 價格幾乎全錯，"
+        "例如 52000 讀成 5208、107500 讀成 10758）。名稱有落差時，展品模糊比對可能"
+        "落到 needs_review 或完全不命中，使用者可以用佐證截圖 + 手動指派修正。"
     )
 
     hit_1440, expected_1440, misses_1440 = hit_rate_group(CASES_1440P, "1440p 原生 8 張", engine_name)
     hit_720, expected_720, misses_720 = hit_rate_group(CASES_720P, "720p 實戰回報 8 張", engine_name)
 
-    print("\n=== 端到端展品命中率總結（唯一前綴 fallback 生效後）===")
+    print("\n=== 端到端展品命中率總結（PP-OCRv6 + 唯一前綴 fallback 生效後）===")
     print(f"1440p：{hit_1440}/{expected_1440}")
     for m in misses_1440:
         print(f"    漏配：{m}")
     print(f"720p：{hit_720}/{expected_720}")
     for m in misses_720:
         print(f"    漏配：{m}")
+    if PREFIX_HITS:
+        print(f"唯一前綴 fallback 本次觸發 {len(PREFIX_HITS)} 次：")
+        for h in PREFIX_HITS:
+            print("    ", h)
+    else:
+        print("唯一前綴 fallback 本次觸發 0 次（PP-OCRv6 之後已成閒置的次要防線，"
+              "見 app/services.py 的說明）")
     print(
         f"合計：{hit_1440 + hit_720}/{expected_1440 + expected_720}——"
         "這是 OCR -> parser -> services.fuzzy_match_item_detailed 全流程的真實命中率，"

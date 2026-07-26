@@ -536,6 +536,14 @@ RapidOCR 用簡體中文模型，即使畫面顯示繁體，OCR 仍會輸出大�
 
 ### 已知限制（誠實記錄，不是隱藏）
 
+**更新（見檔尾「增補（2026-07-26，更換 rec 模型為 PP-OCRv6）」）**：下面這段
+是換引擎當時（RapidOCR + 套件內建 `ch_PP-OCRv4_rec`）的判斷，事後證明
+**判斷錯誤**——追查根因後發現不是「模型對生僻字訓練不足」，而是
+`ch_PP-OCRv4_rec` 內嵌字典只有 6623 字，蟬、鞦、韆、蕩這些字根本不在字典
+裡，模型物理上就吐不出來。換成字典 18708 字的 `PP-OCRv6_rec_small` 後，
+下面列出的漏讀案例幾乎全部消失，僅剩 2 個單字形近誤讀（不是字典缺字）。
+以下原文保留作為歷史記錄，不覆寫：
+
 RapidOCR 的輕量中文模型對少數生僻/筆畫複雜字（蟬、鞦、韆、蕩）或形近字
 （寶↔實、風↔鳳）偶爾會漏讀或讀錯，即使在清晰的 1440p 原生畫面上也會發生
 （已測試調整 `unclip_ratio`/`box_thresh`/`limit_side_len`/放大倍率，均無法
@@ -560,6 +568,14 @@ RapidOCR 的輕量中文模型對少數生僻/筆畫複雜字（蟬、鞦、韆�
 | Windows OCR（舊引擎） | 14/14 | 0/16 | 14/30 |
 | RapidOCR（換引擎後，未加前綴規則） | 11/14 | 11/16 | 22/30 |
 | RapidOCR + 唯一前綴 fallback | **13/14** | **12/16** | **25/30** |
+
+**更新（PP-OCRv6 rec 模型換代，見檔尾新增章節）**：rec 模型再換一次之後，
+這個表格多了一列，且前綴規則在新資料集上已經不再貢獻任何額外命中（見檔尾
+章節的完整分析）：
+
+| | 1440p 原生 8 張 | 720p 實戰 8 張 | 合計 |
+|---|---|---|---|
+| RapidOCR + PP-OCRv6 rec_small（含唯一前綴 fallback） | **13/14** | **16/16** | **29/30** |
 
 RapidOCR 整體大勝 Windows OCR，但在使用者天天使用的 1440p 原生畫質上反而
 退步了 3 筆（看到我嗎、螳螂捕蟬、淫蕩鞦韆六九號漏配）——追查後失敗模式
@@ -609,7 +625,12 @@ RapidOCR 整體大勝 Windows OCR，但在使用者天天使用的 1440p 原生�
   「拜占庭」）正確拒絕。
 - 正規化後長度 < 3 的片段不適用前綴規則，即使技術上仍是唯一前綴。
 
-**已知殘留缺口**（前綴規則設計上就救不回，非疏漏）：
+**已知殘留缺口**（前綴規則設計上就救不回，非疏漏；下面是換 rec 模型為
+PP-OCRv6 之前、`ch_PP-OCRv4_rec` 字典缺字時代的紀錄，**已被檔尾新增章節
+取代**——PP-OCRv6 字典收了「蕩」「鞦」「韆」「風」「寶」這些字，這裡列的
+720p 4 筆漏配全部修正，1440p 的「淫蕩鞦韆六九號」也從「整段缺字」變成
+「只有 1 個字被讀成形近字」，詳見檔尾「增補（2026-07-26，更換 rec 模型為
+PP-OCRv6）」）：
 
 - 1440p 唯一殘留：`金庫內次要目標.jpg` 的「淫蕩鞦韆六九號」，RapidOCR 讀成
   「淫六九号」——中間掉了「蕩鞦韆」三個字，不是單純的**尾字**截斷，不符合
@@ -649,6 +670,10 @@ runtime hook）。體積控制（實測踩坑：直接收會連帶牽連進不�
 其中最大的單一檔案是 `cv2.pyd`（opencv-python 含 GUI 相依，約 90MB）——
 若要進一步壓體積，正式建置時可在乾淨 venv 裡改裝 `opencv-python-headless`
 （drop-in 相容，不需要改程式碼）取代 `opencv-python`。
+
+**更新（PP-OCRv6 rec 模型換代）**：又多收了一顆 `models/PP-OCRv6_rec_small.onnx`
+（自己的檔案，隨 repo 分發），同時濾掉套件內建、換引擎後用不到的
+`ch_PP-OCRv4_rec_infer.onnx`，體積變化與最新實測數字見檔尾新增章節。
 
 **CRITICAL-1（第五輪 review）**：上面這段當時只驗證了「呼叫
 `/api/calibration/test` 能完整跑完截圖→OCR→解析」，這條路徑**不經過**
@@ -831,3 +856,232 @@ log 完全正常，exe 只是悄悄從 108MB 胖回 160MB+。修法：改成先�
 
 打包排除清單、簡繁正規化、唯一前綴 fallback 三節（上方）已就地補上本輪的
 修正說明，不重複列在這裡。
+
+## 增補（2026-07-26，更換 rec 模型為 PP-OCRv6）
+
+### 為什麼再換一次模型：字典缺字，不是模型能力不足
+
+上一輪換引擎後（RapidOCR + 套件內建 `ch_PP-OCRv4_rec`），SPEC 把「蟬、鞦、
+韆、蕩」這些字的漏讀判斷成「模型對生僻字訓練資料較少」，這個判斷是**錯
+的**。追查根因：`ch_PP-OCRv4_rec` 內嵌字典（`session.get_character_list()`
+讀出來）只有 **6623 字**，上面這些繁體字根本不在字典裡——CTC 解碼器的輸出
+空間本身就不包含這個 token，模型物理上不可能吐出這個字，遇到就只能截斷或
+跳過整段名稱。這不是「調參數能修的模型能力問題」，是「字典覆蓋率不夠」的
+資料問題，跟上一輪測試 `unclip_ratio`/`box_thresh`/`limit_side_len`/放大
+倍率都無效是同一個根因——這些參數只影響**偵測**（det）與前處理，不影響
+**辨識**（rec）字典本身收了哪些字。
+
+改用 **PP-OCRv6 的 `rec_small`**（來源：RapidOCR 官方 ModelScope
+`onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx`）：內嵌字典 **18708 字**（含
+特殊 token 共 18710，實測 `len(session.get_character_list())` 驗證），繁體
+字全收，「古董手鐲」「看到我嗎」「螳螂捕蟬」這些字都在字典裡，實測都能
+完整讀出。
+
+### 選型：為什麼是「v6 rec_small + 內建 v4 det」，不是別的組合
+
+Reviewer 用使用者的 16 張真實截圖（1440p 14 筆通知、720p 16 筆通知，共 30
+筆）完整對照過以下方案，結論：
+
+| 方案 | 1440p | 720p | 合計 | 速度 |
+|---|---|---|---|---|
+| 換代前：v4 rec + zhconv | 13/14 | 12/16 | 25/30 | 0.65s |
+| `chinese_cht`（PP-OCRv3 繁體專用模型） | 6/14 | 0/16 | 6/30 | — |
+| **v6 rec_small + 內建 v4 det（採用）** | 13/14 | **16/16** | **29/30** | **0.53s** |
+| v6 rec_small + v6 det_small | 13/14 | 15/16 | 28/30 | 0.50s |
+| v6 rec_tiny | 10/14 | 12/16 | 22/30 | — |
+
+三個關鍵決定：
+
+1. **為什麼不用看起來「本來就是繁體」的 `chinese_cht`**：PaddleOCR 的
+   `chinese_cht`（PP-OCRv3 系列）實測結果是災難性的（6/30，720p 甚至
+   0/16）——這個模型系列本身訓練資料/辨識能力跟 v4/v6 系列不是同一個
+   量級，「模型宣稱支援繁體」不代表「這個特定模型在這個特定畫面來源
+   （遊戲內建字型、放大輸出的低解析度畫面）表現好」，實測數據才算數，
+   不能單看模型描述選型。
+2. **為什麼只換 rec、det 沿用套件內建的 `ch_PP-OCRv4_det`**：換成 v6 的
+   `det_small` 之後合計從 29/30 掉到 28/30（720p 少中 1 筆），速度也沒有
+   顯著差異（0.53s vs 0.50s，在測試機的量測雜訊範圍內）。det 模型負責
+   框出文字行的位置，跟 rec 字典缺字是完全不同的問題，v4 det 本身沒有
+   「認不出某個字」這種限制（它只要框出「這裡有文字」，不需要辨識文字
+   內容），沒有理由為了不存在的問題去承擔命中率下降的風險——只換
+   rec，det 維持不動是實測後的最佳組合，也符合「一次只換一個變因」的
+   驗證原則。
+3. **為什麼是 `rec_small` 不是 `rec_tiny`**：tiny 版更小更快，但命中率
+   明顯更差（22/30，1440p 都只有 10/14）——tiny 版是犧牲精度換體積/速度
+   的極端選項，本專案的體積/速度預算完全負擔得起 small 版（見下方「打包
+   體積」與「效能」），沒有必要犧牲命中率去換這點差異。
+
+本輪把上面第一列到第三列的**開發環境重新驗證**（用 `uv venv` 建的乾淨
+環境，onnxruntime 1.22.1）：`scripts/test_ocr_images.py` 實測 1440p
+13/14、720p 16/16、合計 **29/30**，跟 reviewer 的對照結果完全一致。逐筆
+結果：
+
+- 1440p 8 張（14 筆通知）：僅 `金庫內次要目標.jpg` 的「淫蕩鞦韆六九號」
+  未命中——v6 讀成「淫蕩鞦**鞬**六九號」（「韆」被讀成形近字「鞬」），
+  正規化後相似度 0.857，低於 0.88 門檻；不是尾字截斷（前綴規則的定義），
+  落到未比對，由使用者手動指派。這是唯一可接受的漏配。
+- 720p 8 張（16 筆通知）：**16/16 全部命中**，包含 `example_720_5.jpg`
+  的「科卡爾寶石項圈（丹泉石）」（v6 讀成「科卡**厕**寶石项圈（丹泉石）」，
+  「爾」被讀成形近字「厕」，相似度 0.917，仍高於 0.88 門檻，模糊比對照樣
+  命中，只有嚴格字串比對會顯示 FAIL）。
+
+### 保留 zhconv：PP-OCRv6 仍會輸出簡體
+
+換 rec 模型不影響「模型輸出簡體字」這件事——PP-OCRv6 的訓練資料同樣以
+簡體為主，實測即使字典收了繁體字、且畫面顯示的明明是繁體，仍然常常輸出
+簡體：本輪實測看到的例子有 `滾`→`滚`、`裝飾`→`装飾`／`装饰`、
+`古董手鐲`→`古董手镯`、`金黃`→`金黄`。`app/services.normalize_text` 的
+`zhconv.convert(text, "zh-hant")` 簡繁正規化因此**仍然必要**，沒有因為換
+模型而可以拿掉；打包驗收時也必須繼續驗證 `zhconv` 的資料檔在 frozen 模式
+下真的能載入（見 CRITICAL-1，`build.spec` 的 `collect_data_files("zhconv")`
+與對應 `assert` 沒有變動）。
+
+### 唯一前綴 fallback 重新評估：現在是次要防線，不刪除
+
+換 rec 模型前，前綴規則（`app/services._unique_prefix_match`）是救回
+「看到我嗎」「螳螂捕蟬」「古董手鐲」這幾筆截斷漏配的關鍵機制（25/30 裡有
+3 筆是靠它救回的，若拿掉會退回 22/30）。換成 PP-OCRv6 後**這幾筆漏配的
+根因（字典缺字截斷）本身消失了**——重新測過「開/關前綴規則」對新資料集
+的影響：
+
+- 開啟（現狀）：29/30。
+- 關閉（monkeypatch `_unique_prefix_match` 恆回 `None` 重跑整組
+  30 筆通知）：**仍然 29/30，完全相同**——整個測試過程中 `_unique_prefix_
+  match` 只被呼叫過 1 次（那也是唯一仍然漏配的「淫蕩鞦韆六九號」案例，
+  因為不符合前綴定義本來就會回傳 `None`，開關前綴規則對它沒有影響）。
+
+結論：前綴規則在目前這批樣本上貢獻是 **0 個額外命中**——PP-OCRv6 字典
+擴充後，「尾字被吃掉」這種需要前綴規則救援的失敗模式已經大幅減少（目前
+兩個殘留案例都是「單字被讀成另一個形近字」，不是「缺字截斷」，前綴規則
+天生救不了這種）。**決策：保留，不刪除**，理由：
+
+1. 前綴規則是純粹的 fallback（分數比對優先，見
+   `fuzzy_match_item_detailed`），現在不觸發不代表以後不會觸發——不同
+   遊戲更新／不同畫面內容／不同展品名稱組合仍可能再次出現尾字截斷，這是
+   已經過完整測試驗證（`tests/test_fuzzy_match.py`）、成本极低（只在分數
+   比對失敗時才多跑一次字串前綴比對）的安全網，沒有理由因為「這批樣本
+   用不到」就拆掉。
+2. `PREFIX_MAX_MISSING_CHARS`（HIGH-1 加的缺字上限）等既有安全機制全部
+   維持不動——這是「保留但降級為次要防線」的改動，不是新增或修改邏輯。
+3. SPEC 這裡明確記錄「現在是次要防線」這個事實本身，讓之後的維護者理解
+   ——如果之後又有人拿掉這個規則導致某個展品漏配，可以回頭查這裡的
+   分析，知道「這是換模型後預期會變少觸發，但不是沒用」。
+
+### 開發環境：改用 `uv venv` 隔離，不再動系統 Python 環境
+
+這台開發機的系統 Python（MS Store 版 3.10）是**跨專案共用**的——同一個
+`site-packages` 底下還裝著其他專案依賴的 `pandas==2.1.3`、
+`torchvision==0.19.0`、`ultralytics==8.2.78`，這些套件目前都要求
+`numpy<2`。PP-OCRv6 是較新的 ONNX IR 版本，系統環境原本釘住的
+`onnxruntime==1.15.1` 載入會直接失敗（unsupported model IR version），
+需要升到 `>=1.19`。直接在系統環境 `pip install --upgrade onnxruntime` 有
+弄壞其他專案的風險（`onnxruntime` 的新版可能連帶要求或建議更新的
+`numpy`，一旦被升到 2.x，會讓 `pandas`/`torchvision`/`ultralytics` 全部
+壞掉）。
+
+修法：改用 `uv venv` 在專案根目錄建立**專屬虛擬環境**（`.venv/`，已加進
+`.gitignore`，不進版控），把 `onnxruntime` 升級隔離在這個 venv 裡，完全
+不觸碰系統環境。實測驗證（見下方「相依隔離驗證」）：
+
+- venv 內：`onnxruntime==1.22.1`（滿足 `requirements.txt` 的
+  `>=1.19,<1.23`）、`numpy==1.26.4`（滿足 `<2`）。
+- 系統環境：全程沒有執行過任何 `pip install`／`pip install --upgrade`，
+  `numpy` 仍是 1.25.1、`onnxruntime` 仍是 1.15.1，`pandas`/`torchvision`/
+  `ultralytics` 都能正常 `import`（見「相依隔離驗證」章節的實測輸出）。
+
+`requirements.txt` 新增：
+
+```
+onnxruntime>=1.19,<1.23
+numpy<2
+```
+
+即使在隔離的 venv 裡，`numpy<2` 這條限制**仍然保留**——不是因為系統環境
+的顧慮（venv 已經隔離），而是 `rapidocr-onnxruntime==1.4.4` 本身是針對
+numpy 1.x 系列驗證過的，沒有必要無謂地跳到 numpy 2.x 生態去冒相容性風險。
+
+之後所有指令（`pytest`、`scripts/test_ocr_images.py`、PyInstaller 打包）
+一律用這個 venv 的 Python 執行（`.venv\Scripts\python.exe` 或
+`uv run`），見 README「開發環境設置」。**打包必須在這個 venv 裡進行**——
+如果用系統環境的 `pyinstaller` 打包，`onnxruntime` 仍是 1.15.1，PP-OCRv6
+在打包出來的 exe 裡會載入失敗（詳見下方「打包驗證」，這正是靠
+`GET /api/ocr/status` 回報的 rec 字典字數去明確分辨「載入失敗」跟「悄悄
+退回其他模型」的原因——本專案的 `_create_engine()` 設計上找不到指定的
+rec 模型檔案就直接丟例外、不會有「悄悄退回」這種行為，但 onnxruntime 版本
+不合，`RapidOCR(rec_model_path=...)` 本身會在建立 session 時失敗，一樣
+會被 `is_ocr_available()` 攔到並回報失敗訊息，不會是靜默成功）。
+
+### 打包排除清單更新
+
+`build.spec` 新增：
+
+- `datas += [("models/PP-OCRv6_rec_small.onnx", "models")]`——把專案自己
+  的模型檔收進去，目的地維持跟 `app/static` 一樣的相對路徑慣例（見
+  `app/config.get_bundle_dir()`／`get_models_dir()` 的說明）。
+- 濾掉套件內建、換引擎後用不到的 `ch_PP-OCRv4_rec_infer.onnx`（約
+  10.4MB），`assert` 驗證：新模型確實被收進去、舊模型確實被濾掉、
+  det（`ch_PP-OCRv4_det_infer.onnx`）與 cls
+  （`ch_ppocr_mobile_v2.0_cls_infer.onnx`）兩個模型檔沒有被誤傷。
+
+**意外發現並修正**：改用 `uv venv` 乾淨環境後，`opencv-python` 解出來的
+版本是 `4.11.0.86`（`requirements.txt` 沒有釘住這個間接相依的版本），只
+附帶 **1 份** `opencv_videoio_ffmpeg*.dll`（約 27MB）；先前系統環境解到的
+版本附帶 2 份（合計約 53MB）。`build.spec` 原本的
+`assert _a_binaries_removed >= 2` 因此在新環境下打包會直接失敗——這正是
+這個 assert 原本設計要做的事：behavior 隨環境變了，立刻讓 build 失敗、
+不要悄悄放行。修法：改成 `assert _a_binaries_removed >= 1`（只驗證「至少
+濾到 1 個」，不寫死等於「這個版本剛好有幾個」的數字），並在註解說明數量
+本來就會隨 opencv-python 版本變動。
+
+**實測打包體積**：在 `uv venv` 裡打包（`onnxruntime==1.22.1`、
+`opencv-python==4.11.0.86`，PyInstaller 6.21.0），最終 exe **105.0MB**
+（110,058,624 bytes），對照換模型前的基準 108.65MB——雖然多收了一顆
+21.2MB 的 `PP-OCRv6_rec_small.onnx`、只濾掉一份（而非兩份）ffmpeg DLL，
+但 onnxruntime/opencv 版本更新後其他部分的體積也有變化，兩相抵銷，總體
+反而略微下降。
+
+### 打包驗證（frozen 模式，證明真的載入 PP-OCRv6，不是靜默退回舊模型）
+
+實際打包 → 啟動 exe → 呼叫兩個端點驗證：
+
+1. **`GET /api/ocr/status`**：回應
+   `{"engine":"rapidocr","available":true,"message":"OCR 引擎就緒（RapidOCR
+   / onnxruntime，PP-OCRv6 rec 模型，rec 字典 18710 字，不需要語言包）"}`
+   ——`app/ocr/engine_rapid.rec_dict_size()` 讀出目前引擎實際載入的
+   rec 字典字數，PP-OCRv6 是 18710、套件內建 v4 是 6625，差距夠大，這個
+   數字本身就是「載入的是哪一顆模型」的直接證據（不是靠檔案大小或路徑字
+   串，是從實際載入的 onnxruntime session 讀出來的字典本身）。
+2. **`POST /api/sightings/ocr`**：先建立展品「古董手鐲」「滾！」（繁體），
+   開一場搶劫，分別送簡體 `raw_name`「古董手镯」「滚！」——回應
+   `item_name` 分別正確解析成繁體的「古董手鐲」「滾！」、`needs_review`
+   均為 `false`，證明 zhconv 簡繁正規化在 frozen 模式下確實正常運作（同
+   CRITICAL-1 的驗收精神：驗收要走到比對層，不能只到 parser）。
+3. 額外確認 `data/` 資料夾正確建立在 exe 旁邊（使用者資料），而
+   `models/` 沒有被複製到 exe 旁——PP-OCRv6 模型檔留在 PyInstaller 的
+   `sys._MEIPASS` 解壓縮暫存目錄裡，證明 `get_bundle_dir()`／
+   `get_base_dir()` 兩條路徑解析規則在真實 frozen 執行時確實分流正確，
+   沒有混用。
+
+驗證完畢後已刪除測試用的 `dist/`、`build/` 與展品/搶劫測試資料，不留在
+專案目錄或 exe 裡。
+
+### 相依隔離驗證（系統環境未被本輪改動）
+
+本輪全程只在 `.venv` 裡安裝/升級套件，系統環境（MS Store Python 3.10 的
+使用者 site-packages）沒有執行過任何 `pip install`。改動前後對照：
+
+| 套件 | 本輪之前 | 本輪之後（系統環境） |
+|---|---|---|
+| numpy | 1.25.1 | 1.25.1（未變） |
+| onnxruntime | 1.15.1 | 1.15.1（未變） |
+| pandas | 2.1.3，可正常 import | 2.1.3，可正常 import |
+| torchvision | 0.19.0，可正常 import | 0.19.0，可正常 import |
+| ultralytics | 8.2.78，可正常 import | 8.2.78，可正常 import |
+
+### 效能
+
+`scripts/test_ocr_images.py` 在 `uv venv`（onnxruntime 1.22.1）實測：
+1440p 組平均 0.425s／張、720p 組平均 0.379s／張（完整管線：det + cls +
+rec 三個模型都跑，含 Python 前處理），比換模型前的 0.65s 快，符合
+reviewer 對照表量到的「rec_small 版比 v4 更輕量、推論反而更快」。單次
+辨識仍低於預設 `poll_interval`（0.75s）。

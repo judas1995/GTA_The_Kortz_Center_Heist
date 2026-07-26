@@ -12,6 +12,7 @@ import asyncio
 import pytest
 from PIL import Image
 
+from app import config
 from app.ocr import engine, engine_rapid, engine_windows
 
 
@@ -162,6 +163,59 @@ def test_line_to_ocr_line_last_char_right_edge_matches_line_right_edge_regressio
         assert abs((last.x + last.w) - width) < 1e-6, (
             f"width={width} n_chars={n_chars}：最後一字右緣={last.x + last.w} 應等於行右緣={width}"
         )
+
+
+# ---------------------------------------------------------------------------
+# 增補（更換 rec 模型為 PP-OCRv6）：模型路徑解析、找不到模型時的錯誤訊息、
+# rec_dict_size() 診斷函式——都是純邏輯，monkeypatch 掉就不需要真的建立
+# onnxruntime session（跟這個檔案其餘測試同樣的原則，見檔案頂端說明）。
+# ---------------------------------------------------------------------------
+
+def test_rec_model_path_resolves_under_models_dir(monkeypatch, tmp_path):
+    fake_models_dir = tmp_path / "models"
+    monkeypatch.setattr(config, "get_models_dir", lambda: fake_models_dir)
+    assert engine_rapid._rec_model_path() == fake_models_dir / "PP-OCRv6_rec_small.onnx"
+
+
+def test_create_engine_raises_clear_error_when_model_file_missing(monkeypatch, tmp_path):
+    """HIGH（更換 rec 模型）：模型檔案缺失時必須明確丟出例外，不能靜默退回
+    ``RapidOCR()``（套件內建、字典小很多的 v4 模型）——那樣會讓人以為換模型
+    生效了，但實際上命中率完全沒有變化，且沒有任何錯誤訊號。"""
+    missing_path = tmp_path / "does-not-exist" / "PP-OCRv6_rec_small.onnx"
+    monkeypatch.setattr(engine_rapid, "_rec_model_path", lambda: missing_path)
+    with pytest.raises(FileNotFoundError, match="PP-OCRv6"):
+        engine_rapid._create_engine()
+
+
+def test_rec_dict_size_returns_none_when_engine_not_initialized(monkeypatch):
+    monkeypatch.setattr(engine_rapid, "_ENGINE", None)
+    assert engine_rapid.rec_dict_size() is None
+
+
+def test_rec_dict_size_reads_character_list_length(monkeypatch):
+    """驗證 rec_dict_size() 讀的是 ``text_rec.postprocess_op.character`` 的
+    長度——這是打包驗收時區分「載入的是 PP-OCRv6（18710)還是套件內建 v4
+    （6625）」的診斷訊號（見 engine_rapid.rec_dict_size 的說明），這裡用假
+    物件驗證讀取路徑本身正確，不需要真的載入任何 onnx 模型。"""
+
+    class FakePostprocessOp:
+        character = ["blank", "a", "b", "c", " "]
+
+    class FakeTextRec:
+        postprocess_op = FakePostprocessOp()
+
+    class FakeEngine:
+        text_rec = FakeTextRec()
+
+    monkeypatch.setattr(engine_rapid, "_ENGINE", FakeEngine())
+    assert engine_rapid.rec_dict_size() == 5
+
+
+def test_rec_dict_size_returns_none_on_unexpected_engine_shape(monkeypatch):
+    """純診斷用途：即使底層物件結構因套件版本更新而改變，也不該讓
+    ``is_ocr_available()`` 的主流程整個炸掉，只是拿不到這個診斷數字。"""
+    monkeypatch.setattr(engine_rapid, "_ENGINE", object())
+    assert engine_rapid.rec_dict_size() is None
 
 
 def test_resolution_warning_rapid_only_warns_on_extreme_tiny_capture():

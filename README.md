@@ -311,54 +311,97 @@ A: 可以，把 `KortzHeistTracker.exe` 連同旁邊的 `data/` 資料夾一起�
 
 以下給需要自己改程式碼或重新打包的人看，一般使用者不需要。
 
+### 開發環境設置（`uv venv`，增補：更換 rec 模型為 PP-OCRv6 後改用）
+
+PP-OCRv6 需要 `onnxruntime >= 1.19`，本專案的開發機是**跨專案共用**的
+系統 Python 環境（同一個 site-packages 底下還裝著其他專案依賴的
+`pandas`/`torchvision`/`ultralytics`，這些都要求 `numpy<2`）。直接升級
+系統環境的 `onnxruntime` 有連帶把 `numpy` 拉到 2.x、弄壞其他專案的風險，
+因此改用 [uv](https://github.com/astral-sh/uv) 建立**專屬 venv**，把這個
+專案的相依（含升級後的 `onnxruntime`）完全隔離：
+
+```
+uv venv
+uv pip install -r requirements.txt
+```
+
+之後所有指令都要用這個 venv 的 Python 執行，不要用系統的 `python`/`pip`：
+
+```
+.venv\Scripts\python.exe -m pytest -q
+.venv\Scripts\python.exe scripts\test_ocr_images.py
+```
+
+或用 `uv run` 前綴（`uv run pytest -q`）。**打包也必須在這個 venv 裡進行**
+（見下方「重新打包成 exe」）——如果不小心用系統環境的 `pyinstaller`，系統
+環境的 `onnxruntime` 版本太舊（不支援 PP-OCRv6 的 ONNX IR 版本），打包出來
+的 exe 啟動 OCR 時會失敗。
+
+`requirements.txt` 裡的 `numpy<2` 即使在隔離的 venv 裡也刻意保留——不是
+因為系統環境的顧慮，是 `rapidocr-onnxruntime==1.4.4` 本身是針對 numpy 1.x
+系列驗證過的，沒必要無謂跳到 numpy 2.x 生態冒相容性風險。
+
 ### 跑測試
 
 ```
-pip install -r requirements.txt
-python -m pytest -q
+.venv\Scripts\python.exe -m pytest -q
 ```
+
+（沒有用 `uv venv` 的舊流程：`pip install -r requirements.txt` 後
+`python -m pytest -q`，但升級 onnxruntime 之後不建議再對系統環境這樣做，
+見上方「開發環境設置」。）
 
 ### 原始碼模式啟動
 
 ```
-python main.py
+.venv\Scripts\python.exe main.py
 ```
 
 ### 重新打包成 exe
 
-打包工具用 PyInstaller（開發環境已驗證版本 6.6.0），**沒有**寫進
-`requirements.txt`——它只是建置期工具，一般使用者跑 `pip install -r
-requirements.txt` 不需要它；要重新打包的人自行 `pip install pyinstaller`
-即可。
+打包工具用 PyInstaller（開發環境已驗證版本 6.21.0），**沒有**寫進
+`requirements.txt`——它只是建置期工具，一般使用者跑 `uv pip install -r
+requirements.txt` 不需要它；要重新打包的人在 venv 裡另外裝：
 
 ```
-pip install pyinstaller
-pyinstaller build.spec --noconfirm
+uv pip install pyinstaller
+.venv\Scripts\python.exe -m PyInstaller build.spec --noconfirm
 ```
 
 輸出在 `dist/KortzHeistTracker.exe`。`build.spec` 內有詳細註解說明：
-- `app/static/**`（含地圖底圖）怎麼內嵌進 exe。
+- `app/static/**`（含地圖底圖）、`models/PP-OCRv6_rec_small.onnx`（增補：
+  OCR rec 模型，隨 repo 分發的唯讀資產）怎麼內嵌進 exe，以及這跟
+  `data/`／`settings.json`（使用者資料，exe 旁邊）為什麼是兩套完全不同的
+  路徑慣例（見 `app/config.py` 的 `get_bundle_dir()` vs `get_base_dir()`）。
 - `winsdk`（Windows OCR 備援引擎）與 `rapidocr_onnxruntime`（預設引擎）
-  為什麼都用 `collect_all` 整包收，而不是手動列 hidden-imports。
+  為什麼都用 `collect_all` 整包收，而不是手動列 hidden-imports；套件內建、
+  換模型後用不到的 `ch_PP-OCRv4_rec_infer.onnx` 為什麼被明確濾掉。
 - 體積控制：`excludes` 清單（torch 等完全用不到的重量級套件）、以及
   ffmpeg/opencv_videoio DLL 為什麼要在 `Analysis()` 建立**之後**對
   `a.binaries` 再過濾一次才有效果（PyInstaller 的 `hook-cv2.py` 會在
-  `Analysis()` 執行期間自動把這些 DLL 加回來）。實測本機同時保留兩個
-  OCR 引擎打包約 108MB，其中最大的單一檔案是 `cv2.pyd`
-  （opencv-python 含 GUI 相依，約 90MB）——想再壓體積可以改在乾淨 venv
-  裡裝 `opencv-python-headless`（drop-in 相容）取代 `opencv-python`。
+  `Analysis()` 執行期間自動把這些 DLL 加回來）；這份 DLL 有幾份、多大
+  會隨 opencv-python 解出來的版本變動（實測乾淨 `uv venv` 環境只有 1 份
+  約 27MB，舊系統環境有 2 份合計約 53MB），過濾邏輯與自我驗證的 assert
+  已經改成不寫死份數。實測本機在 `uv venv` 裡打包（同時保留兩個 OCR
+  引擎 + PP-OCRv6 rec 模型）約 **105MB**，其中最大的單一檔案是 `cv2.pyd`
+  （opencv-python 含 GUI 相依，約 90MB）——想再壓體積可以改裝
+  `opencv-python-headless`（drop-in 相容）取代 `opencv-python`。
 - `data/`、`settings.json`、`preset.json` 為什麼不會被打進 exe——它們
   一律以 exe 所在目錄為準，執行期才產生/讀取。
 
 本機是 Microsoft Store 版 Python 3.10（安裝在
-`WindowsApps\...\python.exe`，套件實際裝在使用者的
-`AppData\Local\Packages\...\LocalCache\local-packages` 底下）。實測下來
-PyInstaller 打包本專案（FastAPI + uvicorn + winsdk + mss +
-rapidocr-onnxruntime）**沒有遇到需要額外處理的 MS Store 專屬問題**——
-`sys.frozen` 判斷、靜態檔內嵌、`winsdk` 的 WinRT 動態載入、
-`rapidocr_onnxruntime` 的 ONNX 模型路徑解析都正常運作（已用打包好的 exe
-實際呼叫 `/api/calibration/test` 驗證過 OCR 推論真的能動，不只是能啟動）。
-如果之後真的踩到 MS Store Python
+`WindowsApps\...\python.exe`，`uv venv` 建的 `.venv/` 則是一般的獨立虛擬
+環境，不受 MS Store 的使用者 site-packages 影響）。實測下來 PyInstaller
+打包本專案（FastAPI + uvicorn + winsdk + mss + rapidocr-onnxruntime）
+**沒有遇到需要額外處理的 MS Store 專屬問題**——`sys.frozen` 判斷、靜態檔
+內嵌、`winsdk` 的 WinRT 動態載入、`rapidocr_onnxruntime` 與
+`models/PP-OCRv6_rec_small.onnx` 的路徑解析都正常運作。驗證方式不只是
+「exe 能啟動」：實際呼叫打包好的 exe 的 `GET /api/ocr/status`，確認回應
+訊息裡的 rec 字典字數是 PP-OCRv6 的 18710（不是套件內建 v4 的 6625，
+證明真的載入了正確的模型，不是靜默退回舊模型）；再呼叫
+`POST /api/sightings/ocr` 送簡體 `raw_name`，確認能正確比對到繁體展品
+（證明 zhconv 簡繁正規化在 frozen 模式下也正常運作，驗收有走到比對層，
+不是只到 parser 就停）。如果之後真的踩到 MS Store Python
 的坑（常見案例是簽章/路徑虛擬化導致寫入失敗），建議的替代方案是改用
 [python.org 官方安裝版] Python 3.10 建置（行為更可預期，且能用
 `--icon` 等需要額外檔案存取的 PyInstaller 選項）。

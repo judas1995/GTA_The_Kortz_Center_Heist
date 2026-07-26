@@ -32,6 +32,46 @@ def get_base_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def get_bundle_dir() -> Path:
+    """增補（更換 OCR rec 模型為 PP-OCRv6）：回傳**唯讀打包資產**
+    （``app/static``、``models/`` 等隨程式一起分發、使用者不會修改的檔案）
+    的基準目錄——刻意跟 ``get_base_dir()`` 分開，兩者在 PyInstaller frozen
+    模式下指向完全不同的地方：
+
+    - ``get_base_dir()``：使用者資料（``data/``、``settings.json``、
+      ``preset.json``）的基準目錄，frozen 模式下是**exe 所在目錄**，讓
+      使用者能整包複製備份、也能在 exe 旁邊看到 ``data/``。
+    - ``get_bundle_dir()``（這個函式）：程式本身唯讀資產的基準目錄，frozen
+      模式下是 PyInstaller onefile **執行期解壓縮的暫存目錄**
+      （``sys._MEIPASS``）——跟 ``app/api.py`` 的
+      ``STATIC_DIR = Path(__file__).resolve().parent / "static"`` 是同一種
+      路徑慣例（``app/`` 底下的模組在 frozen 模式下 ``__file__`` 會指向
+      ``sys._MEIPASS/app/...``），這裡回傳的是「專案根目錄」那一層本身
+      （``sys._MEIPASS``），呼叫端自己接上 ``"models"`` 等相對路徑。
+
+    如果兩者搞混——例如把 ``models/PP-OCRv6_rec_small.onnx`` 這種唯讀資產
+    放到 ``get_base_dir()`` 算出來的路徑（exe 旁邊）——使用者複製 exe 到別的
+    機器就會少一個檔案（不像 ``data/`` 是程式自己建立/寫入的），OCR 引擎
+    初始化會直接失敗。
+
+    ``sys.frozen`` 為 True 但意外沒有 ``_MEIPASS``（理論上不會發生，onefile
+    模式下 PyInstaller 一定會設定）時，防禦性 fallback 到 exe 目錄，避免
+    完全掛掉。
+    """
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass)
+        return Path(sys.executable).resolve().parent
+    # app/config.py -> app/ -> 專案根目錄（開發模式下跟 get_base_dir() 相同）
+    return Path(__file__).resolve().parent.parent
+
+
+def get_models_dir() -> Path:
+    """OCR 模型等唯讀資產目錄（``models/``），見 ``get_bundle_dir()`` 的說明。"""
+    return get_bundle_dir() / "models"
+
+
 def get_data_dir(base_dir: Optional[Path] = None) -> Path:
     base = base_dir if base_dir is not None else get_base_dir()
     return base / "data"

@@ -12,6 +12,12 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 
+# 增補（更換 OCR 引擎為 PP-OCRv6）：專屬開發 venv（uv venv 建立），不進版控——
+# 這台開發機的系統 Python 環境是跨專案共用的（pandas/torchvision/ultralytics
+# 等其他專案都靠它），PP-OCRv6 需要 onnxruntime>=1.19，若直接裝進系統環境
+# 會牽連影響其他專案。改用 .venv 隔離，見 README「開發環境設置」。
+.venv/
+
 # 編輯器/系統
 .DS_Store
 Thumbs.db

@@ -18,6 +18,20 @@ pillow>=10.0
 # opencv-python-headless（同樣提供 cv2 這個 import 名稱，drop-in 相容，
 # 不需要改任何程式碼）取代 opencv-python——見 build.spec 開頭註解。
 rapidocr-onnxruntime==1.4.4
+# 增補（更換 rec 模型為 PP-OCRv6_rec_small）：PP-OCRv6 的 ONNX 是 IR
+# （opset/IR version）較新的匯出，onnxruntime 1.15.1（舊版釘住的版本）載入
+# 會直接失敗（unsupported model IR version）。升到 >= 1.19 才能載入；上限
+# < 1.23 是保守作法，避免自動吃到尚未驗證過的更新大版本。
+#
+# 為什麼獨立列出、且不放寬 numpy 版本：這個專案的開發機是跨專案共用的
+# 系統 Python 環境（pandas 2.1.3 / torchvision 0.19.0 / ultralytics 8.2.78
+# 等其他專案都依賴同一個環境安裝，且都要求 numpy<2）。本專案改用
+# `uv venv` 建立專屬 venv 開發（見 README「開發環境設置」），upgrade
+# onnxruntime 不會再牽動系統環境；但即使在隔離的 venv 裡，這裡仍然明確把
+# numpy 釘在 <2——rapidocr-onnxruntime 1.4.4 本身也是針對 numpy 1.x 系列
+# 驗證過的，沒有必要無謂地跳到 numpy 2.x 生態（見 SPEC.md 增補章節）。
+onnxruntime>=1.19,<1.23
+numpy<2
 # 簡體轉繁體：RapidOCR 用簡體中文模型，OCR 原文可能整段是簡體字，
 # app/services.py 的 normalize_text 用這個做簡繁正規化，模糊比對才能跨簡繁
 # 命中使用者輸入的繁體展品清單。純 Python + 內建簡繁對照表（無編譯依賴，

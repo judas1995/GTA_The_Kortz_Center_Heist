@@ -8,6 +8,20 @@
 1440p」，中文細筆畫被插值糊掉——這不是靠 Windows OCR 的多倍率/二值化救援
 能解的，8 張真實 720p 截圖 Windows OCR 價格幾乎全錯，RapidOCR 全對。
 
+增補（更換 rec 模型為 PP-OCRv6_rec_small）：RapidOCR 套件內建的 rec 模型是
+``ch_PP-OCRv4_rec``，內嵌字典只有 6623 字——「滾、鐲、圓、項、蕩、鞦、韆、
+嗎、蟬」這些常出現在展品名稱裡的繁體字**不在字典裡**，模型物理上就吐不出
+這個字，遇到就直接截斷整段名稱（這正是先前一直漏配「淫蕩鞦韆六九號」
+「看到我嗎」「螳螂捕蟬」「古董手鐲」等案例的根因，不是解析度或前處理參數
+能調的問題）。改用 ``models/PP-OCRv6_rec_small.onnx``（字典 18708 字，繁體
+字全收），實測端到端展品命中率從 25/30 提升到 29/30（見 SPEC.md 增補章節
+「PP-OCRv6」小節的完整對照數據），且推論反而更快（0.65s -> 0.53s，small
+版比 v4 的模型更輕量）。**det（偵測）模型維持 RapidOCR 內建的預設
+``ch_PP-OCRv4_det``**——已實測過換成 PP-OCRv6 的 det_small 命中率反而略降
+（29/30 -> 28/30），只換 rec 模型是實測後的最佳組合。模型檔案直接放進
+``models/`` 隨 repo 分發（``app/config.get_models_dir()`` 解析路徑，開發
+模式與 PyInstaller frozen 模式都適用），不是執行期下載。
+
 跟 ``engine_windows.py`` 的兩個關鍵差異：
 
 1. **不需要語言包**：RapidOCR 把中文辨識模型（ONNX 格式）直接打包在
@@ -42,19 +56,34 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from pathlib import Path
 from typing import Optional
 
 from PIL import Image
 
+from app import config
 from app.ocr.parser import OcrLine, OcrResult, OcrWord
 
 logger = logging.getLogger(__name__)
+
+# 增補（更換 rec 模型為 PP-OCRv6）：模型檔名，實際路徑由 config.get_models_dir()
+# 解析（開發模式指向專案根目錄的 models/，frozen 模式指向
+# sys._MEIPASS/models，見 build.spec 的 datas 設定與其 assert）。只換 rec、
+# det 沿用 rapidocr_onnxruntime 套件內建的 ch_PP-OCRv4_det（見模組頂端說明：
+# 實測換 det 也換成 v6 命中率反而略降）。
+_REC_MODEL_FILENAME = "PP-OCRv6_rec_small.onnx"
+
+
+def _rec_model_path() -> Path:
+    return config.get_models_dir() / _REC_MODEL_FILENAME
+
 
 __all__ = [
     "OcrWord",
     "OcrLine",
     "OcrResult",
     "is_ocr_available",
+    "rec_dict_size",
     "recognize",
     "recognize_async",
     "resolution_warning",
@@ -87,17 +116,34 @@ _ENGINE_INIT_ERROR: Optional[Exception] = None
 
 _INSTALL_HINT = (
     "RapidOCR（onnxruntime）引擎初始化失敗，這台機器的 CPU 可能不支援 "
-    "onnxruntime 需要的指令集（例如較舊機型缺少 AVX）。"
+    "onnxruntime 需要的指令集（例如較舊機型缺少 AVX），或是 PP-OCRv6 模型檔"
+    "（models/PP-OCRv6_rec_small.onnx）遺失/未正確打包。"
     "可以到「設定」頁把 OCR 引擎切換為「Windows 內建 OCR」（需要繁體中文"
     "語言包）當作備援，或確認 rapidocr-onnxruntime / onnxruntime 是否正確安裝。"
 )
 
 
 def _create_engine():
-    """實際建立 RapidOCR 實例（會用到 onnxruntime），失敗時丟出例外。"""
+    """實際建立 RapidOCR 實例（會用到 onnxruntime），失敗時丟出例外。
+
+    明確傳 ``rec_model_path`` 指向 PP-OCRv6_rec_small.onnx，取代套件內建的
+    ``ch_PP-OCRv4_rec``（見模組頂端「更換 rec 模型」說明）。刻意**不**在這裡
+    做「找不到就退回套件內建模型」這種 fallback——找不到就是打包/安裝有
+    問題，應該讓 ``is_ocr_available()`` 明確回報失敗，而不是靜默換一顆字典
+    小很多的模型、讓人以為換模型生效了但其實命中率沒有真的提升（build.spec
+    另外用 assert 在打包階段就擋掉「模型沒收進 exe」這種情況）。
+    """
     from rapidocr_onnxruntime import RapidOCR
 
-    return RapidOCR()
+    model_path = _rec_model_path()
+    if not model_path.exists():
+        raise FileNotFoundError(
+            f"找不到 PP-OCRv6 rec 模型檔案：{model_path}。"
+            "開發模式下應該在專案根目錄的 models/PP-OCRv6_rec_small.onnx；"
+            "打包成 exe 時應該由 build.spec 的 datas 收進去（見其中的 assert，"
+            "收不到會讓 build 直接失敗，不會打出一份用回舊模型的 exe）。"
+        )
+    return RapidOCR(rec_model_path=str(model_path))
 
 
 def _get_engine():
@@ -117,11 +163,35 @@ def _get_engine():
     raise _ENGINE_INIT_ERROR  # type: ignore[misc]
 
 
+def rec_dict_size() -> Optional[int]:
+    """診斷用：回傳目前已初始化引擎的 rec 字典字數（含 ``blank``/空白兩個
+    特殊 token）。這是打包驗收時「exe 裡實際載入的是哪一顆 rec 模型」最直接
+    的訊號——``models/PP-OCRv6_rec_small.onnx`` 的字典是 18710（18708 字 +
+    blank + 空白），RapidOCR 套件內建、換引擎前用的 ``ch_PP-OCRv4_rec`` 只有
+    6625（6623 字 + blank + 空白），差距夠大，比對照 onnx 檔案大小更可靠
+    （onnx 檔案可能被 PyInstaller 額外處理過）。引擎尚未成功初始化，或版本
+    更新後底層物件結構改變導致存取失敗（純診斷用途，不該影響主流程）時
+    回傳 ``None``。"""
+    if _ENGINE is None:
+        return None
+    try:
+        return len(_ENGINE.text_rec.postprocess_op.character)
+    except Exception:  # noqa: BLE001 - 純診斷用途
+        return None
+
+
 def is_ocr_available() -> tuple[bool, str]:
-    """啟動時檢查：回傳 (可用與否, 說明訊息)。"""
+    """啟動時檢查：回傳 (可用與否, 說明訊息)。
+
+    成功時的訊息附上 rec 字典字數（見 ``rec_dict_size()``）：這個數字在
+    「PP-OCRv6（18710)」與「套件內建 v4（6625）」之間差距夠大，讓使用者/
+    打包驗收都能不靠看程式碼就確認目前實際載入的是哪一顆 rec 模型
+    （``GET /api/ocr/status`` 會把這則訊息原樣回傳）。"""
     try:
         _get_engine()
-        return True, "OCR 引擎就緒（RapidOCR / onnxruntime，內建中文模型，不需要語言包）"
+        dict_size = rec_dict_size()
+        dict_note = f"，rec 字典 {dict_size} 字" if dict_size is not None else ""
+        return True, f"OCR 引擎就緒（RapidOCR / onnxruntime，PP-OCRv6 rec 模型{dict_note}，不需要語言包）"
     except Exception as exc:  # noqa: BLE001 - 任何初始化失敗都視為「不可用」
         return False, f"{_INSTALL_HINT}（詳細錯誤：{exc}）"
 
