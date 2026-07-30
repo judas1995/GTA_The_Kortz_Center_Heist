@@ -23,7 +23,13 @@ from app.ocr.engine import (
     resolution_warning,
 )
 from app.ocr.parser import OcrLine, OcrResult, OcrWord, parse_notifications
-from app.ocr.watcher import start_watcher, stop_watcher
+from app.ocr.watcher import (
+    is_watcher_paused,
+    pause_watcher,
+    resume_watcher,
+    start_watcher,
+    stop_watcher,
+)
 
 __all__ = [
     "is_ocr_available",
@@ -42,4 +48,7 @@ __all__ = [
     "parse_notifications",
     "start_watcher",
     "stop_watcher",
+    "pause_watcher",
+    "resume_watcher",
+    "is_watcher_paused",
 ]

@@ -30,7 +30,13 @@ from app.ocr.parser import parse_notifications
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["start_watcher", "stop_watcher"]
+__all__ = [
+    "start_watcher",
+    "stop_watcher",
+    "pause_watcher",
+    "resume_watcher",
+    "is_watcher_paused",
+]
 
 # 通知持續可見期間只送一次；消失後要冷卻這麼多秒，才允許同一 key
 # （name, price）再次送出，避免畫面閃爍/OCR 抖動造成重複記錄。
@@ -72,6 +78,24 @@ class _WatcherState:
 
 _state = _WatcherState()
 _state_lock = threading.Lock()
+# 預設暫停：只有 API 成功建立新場次後才恢復。這同時保證程式剛啟動、
+# 尚未開場時不會浪費 CPU 擷取/辨識螢幕。
+_pause_flag = threading.Event()
+_pause_flag.set()
+
+
+def pause_watcher() -> None:
+    """暫停擷取與辨識；不終止背景執行緒，之後可以立即恢復。"""
+    _pause_flag.set()
+
+
+def resume_watcher() -> None:
+    """恢復擷取與辨識。呼叫端應先確認已有進行中場次。"""
+    _pause_flag.clear()
+
+
+def is_watcher_paused() -> bool:
+    return _pause_flag.is_set()
 
 
 def _dedup_key(notification: dict[str, Any]) -> tuple[str, Optional[int]]:
@@ -162,6 +186,13 @@ async def _watch_loop(port: int, base_dir: Optional[Path], stop_flag: threading.
 
     async with httpx.AsyncClient() as client:
         while not stop_flag.is_set():
+            if _pause_flag.is_set():
+                # 暫停期間清掉畫面去重快取；恢復時若通知仍在畫面上，應把它
+                # 當成新的可記錄通知，而不是被暫停前的 visible 狀態吞掉。
+                cache.clear()
+                await _sleep_interruptible(_STOP_POLL_GRANULARITY, stop_flag)
+                continue
+
             loop_start = time.monotonic()
 
             try:
@@ -209,6 +240,12 @@ async def _watch_loop(port: int, base_dir: Optional[Path], stop_flag: threading.
             now = time.monotonic()
             seen_keys: set[tuple[str, Optional[int]]] = set()
 
+            # pause 可能在截圖或 OCR 正執行時被按下；在任何 POST 前再檢查一次，
+            # 避免「畫面已顯示暫停」後仍晚到一筆辨識結果。
+            if _pause_flag.is_set():
+                cache.clear()
+                continue
+
             for notif in notifications:
                 key = _dedup_key(notif)
                 seen_keys.add(key)
@@ -237,6 +274,9 @@ async def _watch_loop(port: int, base_dir: Optional[Path], stop_flag: threading.
                     "is_primary": bool(notif["is_primary"]),
                     "shot_b64": shot_b64,
                 }
+                if _pause_flag.is_set():
+                    cache.clear()
+                    break
                 try:
                     result = await _post_sighting(client, port, body)
                 except Exception:  # noqa: BLE001
@@ -313,3 +353,4 @@ def stop_watcher(timeout: float = 5.0) -> None:
     with _state_lock:
         _state.thread = None
         _state.stop_flag = None
+    _pause_flag.set()

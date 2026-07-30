@@ -75,6 +75,12 @@
     const soundCb = ui.el("input", { type: "checkbox" });
     soundCb.checked = !!settings.sound_enabled;
     const pollInput = ui.el("input", { type: "number", step: "0.05", min: "0.1", max: "10", value: settings.poll_interval });
+    const cutterCostInput = ui.el("input", {
+      type: "number", min: "0", step: "1000", value: settings.cutter_purchase_cost || 70000,
+    });
+    const postalVanDefaultInput = ui.el("input", {
+      type: "number", min: "0", step: "1000", value: settings.postal_van_default_price || 120000,
+    });
 
     // M7：多螢幕選擇。列不出來（例如無顯示器環境）就退化成純數字輸入。
     const monitorSelect = ui.el(
@@ -156,6 +162,8 @@
           monitor_index: parseInt(monitorSelect.value, 10) || 1,
           save_screenshots: saveScreenshotsCb.checked,
           ocr_engine: engineSelect.value,
+          cutter_purchase_cost: parseInt(cutterCostInput.value, 10) || 0,
+          postal_van_default_price: parseInt(postalVanDefaultInput.value, 10) || 0,
         };
         try {
           await App.api.putSettings(body);
@@ -281,6 +289,16 @@
         ui.el("div", { class: "run-fields" }, [
           ui.el("label", { class: "field" }, ["提示音", soundCb]),
           ui.el("label", { class: "field" }, ["輪詢間隔（秒）", pollInput]),
+        ]),
+      ]),
+      ui.el("h2", { class: "section-title" }, ["新場次收益預設"]),
+      ui.el("div", { class: "card" }, [
+        ui.el("div", { class: "run-fields" }, [
+          ui.el("label", { class: "field" }, ["切割器直接購買成本", cutterCostInput]),
+          ui.el("label", { class: "field" }, ["郵局車暫估金額", postalVanDefaultInput]),
+        ]),
+        ui.el("div", { class: "text-dim", style: "font-size:12px; margin-top:8px;" }, [
+          "只影響之後建立的新場次；每場開始時會保存自己的快照，歷史資料不會跟著設定變動。",
         ]),
       ]),
       ui.el("h2", { class: "section-title" }, ["截圖佐證"]),

@@ -270,6 +270,33 @@ def _migrate_v7_add_sighting_review_reason(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sightings ADD COLUMN review_reason TEXT NULL")
 
 
+def _migrate_v8_run_economics(conn: sqlite3.Connection) -> None:
+    """v7 -> v8：每場收益計算需要保存當時的選項與設定快照。
+
+    ``cutter_mode`` 對既有場次刻意維持 NULL，代表「未設定」：舊資料沒有
+    足夠資訊判斷當時是免費取得、直接購買或完全沒拿切割器，不能在升級時
+    擅自扣掉成本。新場次由 API 用設定頁的預設值建立為 ``purchased``。
+
+    郵局車不是一般展品目錄的一部分（沒有地圖點位、OCR 去重或輪換池語意），
+    因此保存成 run 的唯一特殊收益欄位；最佳化時再合成一個 30% 候選物品。
+    """
+    columns = _column_names(conn, "runs")
+    if "primary_bonus_4x" not in columns:
+        conn.execute("ALTER TABLE runs ADD COLUMN primary_bonus_4x INTEGER NOT NULL DEFAULT 0")
+    if "cutter_mode" not in columns:
+        conn.execute("ALTER TABLE runs ADD COLUMN cutter_mode TEXT NULL")
+    if "cutter_cost" not in columns:
+        conn.execute("ALTER TABLE runs ADD COLUMN cutter_cost INTEGER NOT NULL DEFAULT 0")
+    if "postal_van_enabled" not in columns:
+        conn.execute("ALTER TABLE runs ADD COLUMN postal_van_enabled INTEGER NOT NULL DEFAULT 0")
+    if "postal_van_price" not in columns:
+        conn.execute("ALTER TABLE runs ADD COLUMN postal_van_price INTEGER NOT NULL DEFAULT 120000")
+    if "postal_van_price_confirmed" not in columns:
+        conn.execute(
+            "ALTER TABLE runs ADD COLUMN postal_van_price_confirmed INTEGER NOT NULL DEFAULT 0"
+        )
+
+
 # 版本號 -> 升級函式。升級到版本 N 的函式負責把資料庫從「版本 N-1 的形狀」
 # 改成「版本 N 的形狀」。
 _MIGRATIONS = {
@@ -279,9 +306,10 @@ _MIGRATIONS = {
     5: _migrate_v5_item_location_pools,
     6: _migrate_v6_location_source_and_conflict,
     7: _migrate_v7_add_sighting_review_reason,
+    8: _migrate_v8_run_economics,
 }
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def _connect(db_path: PathLike) -> sqlite3.Connection:
@@ -622,12 +650,33 @@ def create_run(
     players: int = 1,
     note: str = "",
     uid: Optional[str] = None,
+    primary_bonus_4x: bool = False,
+    cutter_mode: Optional[str] = None,
+    cutter_cost: int = 0,
+    postal_van_enabled: bool = False,
+    postal_van_price: int = 120000,
+    postal_van_price_confirmed: bool = False,
     commit: bool = True,
 ) -> dict[str, Any]:
     run_uid = uid or str(uuid.uuid4())
     cur = conn.execute(
-        "INSERT INTO runs (started_at, players, note, uid) VALUES (?, ?, ?, ?)",
-        (started_at, players, note, run_uid),
+        """INSERT INTO runs
+           (started_at, players, note, uid, primary_bonus_4x, cutter_mode,
+            cutter_cost, postal_van_enabled, postal_van_price,
+            postal_van_price_confirmed)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            started_at,
+            players,
+            note,
+            run_uid,
+            1 if primary_bonus_4x else 0,
+            cutter_mode,
+            cutter_cost,
+            1 if postal_van_enabled else 0,
+            postal_van_price,
+            1 if postal_van_price_confirmed else 0,
+        ),
     )
     if commit:
         conn.commit()
@@ -643,13 +692,50 @@ def end_run(
     return get_run(conn, run_id)
 
 
+def end_all_active_runs(
+    conn: sqlite3.Connection, ended_at: str, commit: bool = True
+) -> int:
+    """結束資料庫裡所有未結束場次，回傳受影響筆數。
+
+    正常 UI 只允許一個 active run，但舊版/手動資料可能留下多筆；程式重啟
+    時依產品規則全部視為已結束，不能只關最新一筆。
+    """
+    cur = conn.execute(
+        "UPDATE runs SET ended_at = ? WHERE ended_at IS NULL",
+        (ended_at,),
+    )
+    if commit:
+        conn.commit()
+    return cur.rowcount
+
+
 def update_run(
     conn: sqlite3.Connection, run_id: int, commit: bool = True, **fields: Any
 ) -> Optional[dict[str, Any]]:
-    allowed = {"primary_name", "primary_price", "players", "note", "started_at", "ended_at"}
+    allowed = {
+        "primary_name",
+        "primary_price",
+        "primary_bonus_4x",
+        "players",
+        "note",
+        "started_at",
+        "ended_at",
+        "cutter_mode",
+        "cutter_cost",
+        "postal_van_enabled",
+        "postal_van_price",
+        "postal_van_price_confirmed",
+    }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return get_run(conn, run_id)
+    for bool_field in (
+        "primary_bonus_4x",
+        "postal_van_enabled",
+        "postal_van_price_confirmed",
+    ):
+        if bool_field in updates:
+            updates[bool_field] = 1 if updates[bool_field] else 0
     set_clause = ", ".join(f"{k} = ?" for k in updates)
     values = list(updates.values()) + [run_id]
     conn.execute(f"UPDATE runs SET {set_clause} WHERE id = ?", values)

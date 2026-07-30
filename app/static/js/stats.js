@@ -14,6 +14,7 @@
 
   let expandedRunId = null;
   let expandedRunDetail = null;
+  let expandedOptimizerRecalculate = null;
   let runRowRefs = {}; // run_id -> { tr, countCell, totalCell }
 
   function init() {
@@ -41,6 +42,7 @@
       itemsEditMode = false;
       expandedRunId = null;
       expandedRunDetail = null;
+      expandedOptimizerRecalculate = null;
       runRowRefs = {};
 
       container.innerHTML = "";
@@ -422,6 +424,12 @@
     const { count, total } = statsOf(detail);
     ref.countCell.textContent = String(count);
     ref.totalCell.textContent = "$" + ui.fmtMoney(total);
+    ref.primaryNameCell.textContent = detail.primary_name || "-";
+    ref.primaryPriceCell.textContent = detail.primary_price
+      ? "$" + ui.fmtMoney(detail.primary_price) + (detail.primary_bonus_4x ? " ×4" : "")
+      : "-";
+    ref.playersCell.textContent = String(detail.players || 1);
+    ref.noteCell.textContent = detail.note || "-";
   }
 
   // L-7：目前展開明細的場次剛好是進行中的場次時，OCR/手動即時進帳要能
@@ -459,6 +467,7 @@
           expandedRunDetail.sightings = (expandedRunDetail.sightings || []).filter((x) => x.uid !== deleted.uid);
         }
         updateRunRowCells(run.id, expandedRunDetail);
+        if (expandedOptimizerRecalculate) expandedOptimizerRecalculate();
         if (state.activeRun && state.activeRun.id === run.id) activeOpts.onRowDeleted(deleted);
       },
       onRowUpdated: (updated) => {
@@ -468,6 +477,7 @@
           if (idx >= 0) list[idx] = updated;
         }
         updateRunRowCells(run.id, expandedRunDetail);
+        if (expandedOptimizerRecalculate) expandedOptimizerRecalculate();
         if (state.activeRun && state.activeRun.id === run.id) activeOpts.onRowUpdated(updated);
       },
     };
@@ -489,14 +499,20 @@
   function runRow(run) {
     const countCell = ui.el("td", {}, [String(run.sighting_count)]);
     const totalCell = ui.el("td", {}, ["$" + ui.fmtMoney(run.total_value)]);
+    const primaryNameCell = ui.el("td", {}, [run.primary_name || "-"]);
+    const primaryPriceCell = ui.el("td", {}, [
+      run.primary_price ? "$" + ui.fmtMoney(run.primary_price) + (run.primary_bonus_4x ? " ×4" : "") : "-",
+    ]);
+    const playersCell = ui.el("td", {}, [String(run.players)]);
+    const noteCell = ui.el("td", {}, [run.note || "-"]);
     const tr = ui.el("tr", { class: "run-row", "data-run-id": String(run.id) }, [
       ui.el("td", {}, [ui.fmtTime(run.started_at)]),
-      ui.el("td", {}, [run.primary_name || "-"]),
-      ui.el("td", {}, [run.primary_price ? "$" + ui.fmtMoney(run.primary_price) : "-"]),
+      primaryNameCell,
+      primaryPriceCell,
       countCell,
       totalCell,
-      ui.el("td", {}, [String(run.players)]),
-      ui.el("td", {}, [run.note || "-"]),
+      playersCell,
+      noteCell,
       ui.el("td", {}, [
         (() => {
           const delBtn = ui.el("button", {
@@ -528,7 +544,9 @@
       ]),
     ]);
     tr.addEventListener("click", () => toggleExpand(run));
-    runRowRefs[run.id] = { tr, countCell, totalCell };
+    runRowRefs[run.id] = {
+      tr, countCell, totalCell, primaryNameCell, primaryPriceCell, playersCell, noteCell,
+    };
     return tr;
   }
 
@@ -537,7 +555,11 @@
     if (ref) { ref.tr.remove(); delete runRowRefs[runId]; }
     const detailTr = document.querySelector(`tr.run-detail-row[data-run-id="${runId}"]`);
     if (detailTr) detailTr.remove();
-    if (expandedRunId === runId) { expandedRunId = null; expandedRunDetail = null; }
+    if (expandedRunId === runId) {
+      expandedRunId = null;
+      expandedRunDetail = null;
+      expandedOptimizerRecalculate = null;
+    }
   }
 
   async function toggleExpand(run) {
@@ -549,6 +571,7 @@
       if (detailTr) detailTr.remove();
       expandedRunId = null;
       expandedRunDetail = null;
+      expandedOptimizerRecalculate = null;
       return;
     }
 
@@ -557,6 +580,7 @@
       if (prevTr) prevTr.remove();
       expandedRunId = null;
       expandedRunDetail = null;
+      expandedOptimizerRecalculate = null;
     }
 
     let detail;
@@ -573,10 +597,26 @@
 
   function buildRunDetailRow(run, detail) {
     const table = App.runs.buildSightingsTable(detail.sightings, makeRunDetailSightingOpts(run));
+    const optimizerWidget = App.runs.renderOptimizerWidget(run.id, detail.players || run.players || 1);
+    expandedOptimizerRecalculate = optimizerWidget.recalculate;
+    const fieldsCard = App.runs.renderRunFieldsCard(detail, {
+      onUpdated: (updated) => {
+        expandedRunDetail = updated;
+        updateRunRowCells(run.id, updated);
+        if (optimizerWidget.setPlayers) optimizerWidget.setPlayers(updated.players);
+        if (expandedOptimizerRecalculate) expandedOptimizerRecalculate();
+        if (state.activeRun && state.activeRun.id === run.id) {
+          state.activeRun = updated;
+          state.emit("activeRun", state.activeRun);
+        }
+      },
+    });
     const body = ui.el("div", {}, [
+      ui.el("h2", { class: "section-title" }, ["場次收益資料（可事後修正）"]),
+      fieldsCard,
       ui.el("div", { class: "table-wrap" }, [table]),
       ui.el("h2", { class: "section-title" }, ["背包建議（可切換人數重新計算，不影響本場次記錄的人數）"]),
-      App.runs.renderOptimizerWidget(run.id, detail.players || run.players || 1),
+      optimizerWidget,
     ]);
     return ui.el("tr", { class: "run-detail-row", "data-run-id": String(run.id) }, [
       ui.el("td", { colspan: "8" }, [body]),

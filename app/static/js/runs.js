@@ -81,18 +81,21 @@
     ]);
   }
 
-  function saveRunField(field, value) {
-    App.api.updateRun(state.activeRun.id, { [field]: value })
-      .then(() => {
-        if (!state.activeRun) return;
-        state.activeRun[field] = value;
-        // H-3：這裡原本只改本地 state、不 emit，導致其他讀這個欄位的 UI
-        // （尤其是背包建議 widget 的人數輸入框——它不屬於這幾個欄位輸入框，
-        // 不會因為使用者打字而自己更新）永遠看不到「人數 N」被改掉這件事。
-        // 補上 emit 讓 updateActiveRun() 有機會把新值同步過去。
-        state.emit("activeRun", state.activeRun);
-      })
-      .catch((e) => ui.toast("儲存失敗：" + e.message, "error"));
+  async function saveActiveRunFields(fields) {
+    const current = state.activeRun;
+    if (!current) return null;
+    try {
+      // 後端回傳完整 detail（包含重新計算的平均比較），直接取代快照，避免
+      // 前端只改單一欄位後留下其他衍生值過期。
+      const updated = await App.api.updateRun(current.id, fields);
+      if (!state.activeRun || state.activeRun.id !== current.id) return updated;
+      state.activeRun = updated;
+      state.emit("activeRun", state.activeRun);
+      return updated;
+    } catch (e) {
+      ui.toast("儲存失敗：" + e.message, "error");
+      return null;
+    }
   }
 
   function setValueIfNotFocused(input, value) {
@@ -105,11 +108,214 @@
     return `已記錄 ${run.sighting_count || 0} 件，總值 $${ui.fmtMoney(run.total_value || 0)}`;
   }
 
+  function updatePriceComparison(el, comparison) {
+    el.className = "price-comparison";
+    if (!comparison) {
+      el.textContent = "";
+      el.style.display = "none";
+      el.removeAttribute("title");
+      return;
+    }
+    let pct = Math.round(comparison.percent || 0);
+    if (Object.is(pct, -0)) pct = 0;
+    el.style.display = "";
+    el.classList.add(pct > 0 ? "positive" : (pct < 0 ? "negative" : "neutral"));
+    const sign = pct > 0 ? "+" : "";
+    el.textContent = `較過往平均 ${sign}${pct}%（${comparison.sample_count} 筆）`;
+    el.title = `過往平均 $${ui.fmtMoney(Math.round(comparison.average))}`;
+  }
+
+  function priceComparisonEl(comparison) {
+    const el = ui.el("div", { class: "price-comparison" });
+    updatePriceComparison(el, comparison);
+    return el;
+  }
+
+  function cutterModeOptions(selected) {
+    const options = [
+      ["", "未設定（舊場次待確認）"],
+      ["free_mission", "做任務取得（免費）"],
+      ["purchased", "直接購買"],
+      ["not_acquired", "不取得"],
+    ];
+    return options.map(([value, label]) => {
+      const option = ui.el("option", { value }, [label]);
+      if ((selected || "") === value) option.setAttribute("selected", "selected");
+      return option;
+    });
+  }
+
+  function renderRunFieldsCard(run, opts) {
+    opts = opts || {};
+    let current = run;
+
+    const primaryNameInput = ui.el("input", { type: "text", value: run.primary_name || "" });
+    const primaryPriceInput = ui.el("input", { type: "number", min: "0", value: run.primary_price || 0 });
+    const primaryComparison = priceComparisonEl(run.primary_price_comparison);
+    const primaryBonusCb = ui.el("input", { type: "checkbox" });
+    primaryBonusCb.checked = !!run.primary_bonus_4x;
+    const primaryEffective = ui.el("div", { class: "text-gold economics-value" });
+    const playersInput = ui.el("input", { type: "number", min: "1", max: "8", value: run.players || 1 });
+    const noteInput = ui.el("input", { type: "text", value: run.note || "" });
+
+    const cutterSelect = ui.el("select", {}, cutterModeOptions(run.cutter_mode));
+    const cutterCostInput = ui.el("input", { type: "number", min: "0", value: run.cutter_cost || 0 });
+    const cutterPending = ui.el("div", { class: "warn-inline" });
+
+    const postalEnabledCb = ui.el("input", { type: "checkbox" });
+    postalEnabledCb.checked = !!run.postal_van_enabled;
+    const postalPriceInput = ui.el("input", { type: "number", min: "0", value: run.postal_van_price || 0 });
+    const postalComparison = priceComparisonEl(run.postal_van_price_comparison);
+    const postalStatus = ui.el("span", { class: "badge" });
+    const postalConfirmBtn = ui.el("button", { class: "btn btn-secondary", type: "button" }, ["確認實際金額"]);
+
+    async function persist(fields) {
+      let updated;
+      if (opts.save) {
+        updated = await opts.save(fields);
+      } else {
+        try {
+          updated = await App.api.updateRun(current.id, fields);
+        } catch (e) {
+          ui.toast("儲存失敗：" + e.message, "error");
+          return null;
+        }
+      }
+      if (!updated) return null;
+      current = updated;
+      sync(updated);
+      if (opts.onUpdated) opts.onUpdated(updated);
+      return updated;
+    }
+
+    // Capture the value at input time. Another immediate control change can cause
+    // sync() before the debounce fires; reading input.value later would then save
+    // the older server value over what the user just typed.
+    const savePrimaryName = ui.debounce(
+      (value) => persist({ primary_name: value.trim() }), 500
+    );
+    const savePrimaryPrice = ui.debounce(
+      (value) => persist({ primary_price: parseInt(value, 10) || 0 }), 500
+    );
+    primaryNameInput.addEventListener("input", (ev) => savePrimaryName(ev.target.value));
+    primaryPriceInput.addEventListener("input", (ev) => savePrimaryPrice(ev.target.value));
+    primaryBonusCb.addEventListener("change", () => persist({ primary_bonus_4x: primaryBonusCb.checked }));
+    const savePlayers = ui.debounce(
+      (value) => persist({ players: Math.max(1, Math.min(8, parseInt(value, 10) || 1)) }), 500
+    );
+    const saveNote = ui.debounce((value) => persist({ note: value }), 500);
+    playersInput.addEventListener("input", (ev) => savePlayers(ev.target.value));
+    noteInput.addEventListener("input", (ev) => saveNote(ev.target.value));
+
+    cutterSelect.addEventListener("change", () => {
+      if (!cutterSelect.value) {
+        cutterSelect.value = current.cutter_mode || "";
+        return;
+      }
+      persist({ cutter_mode: cutterSelect.value });
+    });
+    const saveCutterCost = ui.debounce(
+      (value) => persist({ cutter_cost: parseInt(value, 10) || 0 }), 500
+    );
+    cutterCostInput.addEventListener("input", (ev) => saveCutterCost(ev.target.value));
+
+    postalEnabledCb.addEventListener("change", async () => {
+      if (!postalEnabledCb.checked && current.postal_van_price_confirmed) {
+        const ok = ui.confirmDialog("郵局車金額已確認，取消勾選會把它從本場最佳化與收益移除。確定取消？");
+        if (!ok) {
+          postalEnabledCb.checked = true;
+          return;
+        }
+      }
+      await persist({ postal_van_enabled: postalEnabledCb.checked });
+    });
+    const savePostalPrice = ui.debounce(
+      (value) => persist({ postal_van_price: parseInt(value, 10) || 0 }), 500
+    );
+    postalPriceInput.addEventListener("input", (ev) => savePostalPrice(ev.target.value));
+    postalConfirmBtn.addEventListener("click", () => persist({
+      postal_van_price: parseInt(postalPriceInput.value, 10) || 0,
+      postal_van_price_confirmed: true,
+    }));
+
+    function sync(updated) {
+      current = updated;
+      setValueIfNotFocused(primaryNameInput, updated.primary_name || "");
+      setValueIfNotFocused(primaryPriceInput, updated.primary_price || 0);
+      primaryBonusCb.checked = !!updated.primary_bonus_4x;
+      primaryEffective.textContent = `計入收益：$${ui.fmtMoney(updated.primary_effective_price || 0)}`;
+      updatePriceComparison(primaryComparison, updated.primary_price_comparison);
+      setValueIfNotFocused(playersInput, updated.players || 1);
+      setValueIfNotFocused(noteInput, updated.note || "");
+
+      cutterSelect.value = updated.cutter_mode || "";
+      setValueIfNotFocused(cutterCostInput, updated.cutter_cost || 0);
+      cutterCostInput.disabled = updated.cutter_mode !== "purchased";
+      cutterPending.textContent = updated.cutter_mode == null ? "⚠ 切割器方式待確認；目前不扣成本，30% 物品仍列入候選。" : "";
+      cutterPending.style.display = updated.cutter_mode == null ? "" : "none";
+
+      postalEnabledCb.checked = !!updated.postal_van_enabled;
+      setValueIfNotFocused(postalPriceInput, updated.postal_van_price || 0);
+      postalPriceInput.disabled = !updated.postal_van_enabled;
+      postalConfirmBtn.disabled = !updated.postal_van_enabled || !!updated.postal_van_price_confirmed;
+      postalConfirmBtn.textContent = updated.postal_van_price_confirmed ? "已確認實際金額" : "確認實際金額";
+      postalStatus.className = "badge " + (updated.postal_van_price_confirmed ? "badge-good" : "");
+      postalStatus.textContent = updated.postal_van_price_confirmed ? "實際" : "暫估";
+      postalStatus.style.display = updated.postal_van_enabled ? "" : "none";
+      updatePriceComparison(postalComparison, updated.postal_van_price_comparison);
+    }
+
+    const card = ui.el("div", { class: "card" }, [
+      ui.el("div", { class: "run-fields economics-fields" }, [
+        ui.el("label", { class: "field" }, ["主目標名稱", primaryNameInput]),
+        ui.el("label", { class: "field" }, ["主目標基本價格", primaryPriceInput, primaryComparison]),
+        ui.el("label", { class: "field checkbox-field" }, ["本週首次（主目標 ×4）", primaryBonusCb]),
+        ui.el("div", { class: "field" }, ["主目標計入金額", primaryEffective]),
+        ui.el("label", { class: "field" }, ["人數 N", playersInput]),
+        ui.el("label", { class: "field" }, ["切割器取得方式", cutterSelect, cutterPending]),
+        ui.el("label", { class: "field" }, ["切割器購買成本（本場快照）", cutterCostInput]),
+        ui.el("label", { class: "field wide" }, ["備註", noteInput]),
+        ui.el("label", { class: "field checkbox-field" }, ["包含郵局車（30%）", postalEnabledCb]),
+        ui.el("label", { class: "field" }, ["郵局車金額", postalPriceInput, postalComparison]),
+        ui.el("div", { class: "field postal-confirm-field" }, ["郵局車狀態", ui.el("div", {}, [postalStatus, postalConfirmBtn])]),
+      ]),
+    ]);
+    sync(run);
+    if (opts.out) opts.out.runFieldsUpdate = sync;
+    return card;
+  }
+
   function renderActiveRun(run, out) {
     const wrap = ui.el("div", {});
 
     const headerStats = ui.el("div", { class: "text-dim" }, [statsText(run)]);
     out.headerStats = headerStats;
+
+    let ocrPaused = false;
+    const ocrToggleBtn = ui.el("button", { class: "btn btn-secondary", disabled: "disabled" }, ["讀取 OCR 狀態…"]);
+    async function refreshOcrButton() {
+      try {
+        const status = await App.api.getOcrControl();
+        ocrPaused = !!status.paused;
+        ocrToggleBtn.disabled = false;
+        ocrToggleBtn.className = "btn " + (ocrPaused ? "btn-primary" : "btn-secondary");
+        ocrToggleBtn.textContent = ocrPaused ? "▶ 恢復 OCR" : "⏸ 暫停 OCR";
+      } catch (e) {
+        ocrToggleBtn.textContent = "OCR 狀態讀取失敗";
+      }
+    }
+    ocrToggleBtn.addEventListener("click", async () => {
+      ocrToggleBtn.disabled = true;
+      try {
+        const status = ocrPaused ? await App.api.resumeOcr() : await App.api.pauseOcr();
+        ocrPaused = !!status.paused;
+        ui.toast(ocrPaused ? "OCR 已暫停，不再擷取螢幕" : "OCR 已恢復", "success");
+      } catch (e) {
+        ui.toast("切換 OCR 失敗：" + e.message, "error");
+      }
+      await refreshOcrButton();
+    });
+    refreshOcrButton();
 
     // 標頭
     wrap.appendChild(ui.el("div", { class: "card run-header" }, [
@@ -117,49 +323,33 @@
         ui.el("div", {}, ["開始時間：" + ui.fmtTime(run.started_at)]),
         headerStats,
       ]),
-      ui.el("button", {
-        class: "btn btn-danger",
-        onclick: async () => {
-          const current = state.activeRun;
-          const priceEmpty = !current.primary_price;
-          if (priceEmpty) {
-            const ok = ui.confirmDialog("主目標金額尚未填寫，仍要結束嗎？未填將記為 0");
-            if (!ok) return;
-          }
-          try {
-            await App.api.endRun(current.id);
-            await state.refreshActiveRun();
-            ui.toast("場次已結束", "success");
-          } catch (e) {
-            ui.toast("結束場次失敗：" + e.message, "error");
-          }
-        },
-      }, ["結束場次"]),
-    ]));
-
-    // 主目標 / 人數 / 備註
-    const primaryNameInput = ui.el("input", { type: "text", value: run.primary_name || "" });
-    primaryNameInput.addEventListener("input", ui.debounce(() => saveRunField("primary_name", primaryNameInput.value), 500));
-    const primaryPriceInput = ui.el("input", { type: "number", value: run.primary_price || 0 });
-    primaryPriceInput.addEventListener("input", ui.debounce(() => saveRunField("primary_price", parseInt(primaryPriceInput.value, 10) || 0), 500));
-    const playersInput = ui.el("input", { type: "number", min: "1", value: run.players || 1 });
-    playersInput.addEventListener("input", ui.debounce(() => saveRunField("players", Math.max(1, parseInt(playersInput.value, 10) || 1)), 500));
-    const noteInput = ui.el("input", { type: "text", value: run.note || "" });
-    noteInput.addEventListener("input", ui.debounce(() => saveRunField("note", noteInput.value), 500));
-
-    out.primaryNameInput = primaryNameInput;
-    out.primaryPriceInput = primaryPriceInput;
-    out.playersInput = playersInput;
-    out.noteInput = noteInput;
-
-    wrap.appendChild(ui.el("div", { class: "card" }, [
-      ui.el("div", { class: "run-fields" }, [
-        ui.el("label", { class: "field" }, ["主目標名稱", primaryNameInput]),
-        ui.el("label", { class: "field" }, ["主目標金額", primaryPriceInput]),
-        ui.el("label", { class: "field" }, ["人數 N", playersInput]),
-        ui.el("label", { class: "field wide" }, ["備註", noteInput]),
+      ui.el("div", { class: "run-header-actions" }, [
+        ocrToggleBtn,
+        ui.el("button", {
+          class: "btn btn-danger",
+          onclick: async () => {
+            const current = state.activeRun;
+            const priceEmpty = !current.primary_price;
+            if (priceEmpty) {
+              const ok = ui.confirmDialog("主目標金額尚未填寫，仍要結束嗎？未填將記為 0");
+              if (!ok) return;
+            }
+            try {
+              await App.api.endRun(current.id);
+              await state.refreshActiveRun();
+              ui.toast("場次已結束", "success");
+            } catch (e) {
+              ui.toast("結束場次失敗：" + e.message, "error");
+            }
+          },
+        }, ["結束場次"]),
       ]),
     ]));
+
+    wrap.appendChild(renderRunFieldsCard(run, {
+      out,
+      save: saveActiveRunFields,
+    }));
 
     // 偵察紀錄
     wrap.appendChild(ui.el("h2", { class: "section-title" }, ["偵察紀錄"]));
@@ -178,10 +368,7 @@
   function updateActiveRun(run, out) {
     if (!out) return;
     out.headerStats.textContent = statsText(run);
-    setValueIfNotFocused(out.primaryNameInput, run.primary_name || "");
-    setValueIfNotFocused(out.primaryPriceInput, run.primary_price || 0);
-    setValueIfNotFocused(out.playersInput, run.players || 1);
-    setValueIfNotFocused(out.noteInput, run.note || "");
+    if (out.runFieldsUpdate) out.runFieldsUpdate(run);
     // H-3：背包建議 widget 的人數輸入框不屬於上面那組欄位，是獨立的
     // what-if 輸入框，但使用者若還沒動過它，應該跟著 run.players 的最新值走
     // （未聚焦才改，理由同上——避免蓋掉使用者正在打的 what-if 數字）。
@@ -197,6 +384,7 @@
     // 手動新增表單送出。表格本身不會再有第二條各自為政的 DOM 更新路徑，
     // 幽靈列/缺列自然消失。
     reconcileSightingsTable(out.tableWrap, run.sightings, makeSightingOpts());
+    if (out.optimizerRecalculate) out.optimizerRecalculate();
   }
 
   // ---------------- 偵察紀錄表格（也給統計頁場次明細重用） ----------------
@@ -259,6 +447,9 @@
       s.price, s.item_id, s.item_name, s.item_bag_pct, s.is_requested, s.recorded_at, s.has_shot,
       s.location_id, s.location_presumed, s.location_source, s.location_conflict,
       s.needs_review, s.review_reason,
+      s.price_comparison && s.price_comparison.percent,
+      s.price_comparison && s.price_comparison.sample_count,
+      s.price_comparison && s.price_comparison.average,
       (s.candidate_location_ids || []).join(","),
     ].join("|");
   }
@@ -489,6 +680,10 @@
         ui.toast("更新價格失敗：" + e.message, "error");
       }
     }, 400));
+    const priceCell = ui.el("div", { class: "price-cell" }, [
+      priceInput,
+      priceComparisonEl(s.price_comparison),
+    ]);
 
     const requestedCheckbox = ui.el("input", { type: "checkbox" });
     requestedCheckbox.checked = !!s.is_requested;
@@ -566,7 +761,7 @@
       ui.el("td", {}, [ui.fmtTime(s.recorded_at)]),
       buildLocationCell(s, opts, replaceRow),
       ui.el("td", {}, [nameCell]),
-      ui.el("td", {}, [priceInput]),
+      ui.el("td", {}, [priceCell]),
       ui.el("td", {}, [s.item_bag_pct !== null && s.item_bag_pct !== undefined ? s.item_bag_pct + "%" : "-"]),
       ui.el("td", { class: "mono" }, [cpCellText(s)]),
       ui.el("td", {}, [requestedCheckbox]),
@@ -734,37 +929,72 @@
     // 統計頁展開的歷史場次 widget 可能同時存在於 DOM（分頁只是 display:none
     // 切換，不是真的移除），兩個一樣的 id 是重複 id。改用 class。
     const resultBox = ui.el("div", { class: "optimizer-result" });
+    const calculateBtn = ui.el("button", { class: "btn btn-primary" }, ["重新計算"]);
+    let requestSequence = 0;
+
+    async function calculate() {
+      const sequence = ++requestSequence;
+      calculateBtn.disabled = true;
+      resultBox.innerHTML = "計算中…";
+      try {
+        const liveDefault = live && state.activeRun ? (state.activeRun.players || 1) : (defaultPlayers || 1);
+        const players = Math.max(1, Math.min(8, parseInt(playersInput.value, 10) || liveDefault));
+        const result = await App.api.optimize(runId, players);
+        // 多個快速變更可能讓舊請求晚回；只有最後一次結果可以覆蓋畫面。
+        if (sequence === requestSequence) renderOptimizerResult(resultBox, result, players);
+      } catch (e) {
+        if (sequence === requestSequence) {
+          resultBox.innerHTML = "";
+          ui.toast("計算失敗：" + e.message, "error");
+        }
+      } finally {
+        if (sequence === requestSequence) calculateBtn.disabled = false;
+      }
+    }
+    const scheduleCalculate = ui.debounce(calculate, 180);
+    calculateBtn.addEventListener("click", calculate);
+    playersInput.addEventListener("input", scheduleCalculate);
+
     card.appendChild(ui.el("div", { class: "optimizer-toolbar" }, [
       ui.el("label", { class: "field-inline" }, ["人數", playersInput]),
-      ui.el("button", {
-        class: "btn btn-primary",
-        onclick: async (ev) => {
-          ev.target.disabled = true;
-          resultBox.innerHTML = "計算中…";
-          try {
-            const liveDefault = live && state.activeRun ? (state.activeRun.players || 1) : (defaultPlayers || 1);
-            const players = Math.max(1, Math.min(8, parseInt(playersInput.value, 10) || liveDefault));
-            const result = await App.api.optimize(runId, players);
-            renderOptimizerResult(resultBox, result, players);
-          } catch (e) {
-            resultBox.innerHTML = "";
-            ui.toast("計算失敗：" + e.message, "error");
-          } finally {
-            ev.target.disabled = false;
-          }
-        },
-      }, ["計算"]),
+      calculateBtn,
     ]));
     card.appendChild(resultBox);
-    if (live && opts.out) opts.out.optimizerPlayersInput = playersInput;
+    card.recalculate = scheduleCalculate;
+    card.setPlayers = (value) => setValueIfNotFocused(playersInput, value || 1);
+    if (live && opts.out) {
+      opts.out.optimizerPlayersInput = playersInput;
+      opts.out.optimizerRecalculate = scheduleCalculate;
+    }
+    // 進行中與歷史場次展開後都先自動算一次。
+    setTimeout(calculate, 0);
     return card;
   }
 
   function renderOptimizerResult(box, result, players) {
     box.innerHTML = "";
-    box.appendChild(ui.el("div", { style: "margin-top:10px;" }, [
-      "總價：", ui.el("span", { class: "text-gold" }, ["$" + ui.fmtMoney(result.total_value)]),
+    const estimateMark = result.has_estimates ? "（含暫估金額）" : "";
+    box.appendChild(ui.el("div", { class: "economics-summary" }, [
+      ui.el("div", {}, ["背包次要目標", ui.el("strong", {}, ["$" + ui.fmtMoney(result.secondary_value)])]),
+      ui.el("div", {}, ["主目標", ui.el("strong", {}, ["$" + ui.fmtMoney(result.primary_value)])]),
+      ui.el("div", {}, ["切割器成本", ui.el("strong", { class: result.cutter_cost ? "text-bad" : "" }, [
+        (result.cutter_cost ? "−$" : "$") + ui.fmtMoney(result.cutter_cost),
+      ])]),
+      ui.el("div", { class: "economics-net" }, [
+        "淨收益" + estimateMark,
+        ui.el("strong", { class: "text-gold" }, ["$" + ui.fmtMoney(result.net_value)]),
+      ]),
+      ui.el("div", { class: "economics-per-player" }, [
+        `每人收益（${players} 人）`,
+        ui.el("strong", { class: "text-gold" }, ["$" + ui.fmtMoney(result.per_player_value)]),
+      ]),
     ]));
+
+    if (result.cutter_pending) {
+      box.appendChild(ui.el("div", { class: "warn-box" }, [
+        "⚠ 切割器取得方式尚未設定：目前不扣成本，並暫時讓一般 30% 物品參與最佳化。",
+      ]));
+    }
 
     // L4：背包最佳化本質上是近似解（NP-hard 裝箱問題的啟發式），一律標註
     // 清楚，避免使用者誤以為是嚴格數學最優解。
@@ -777,7 +1007,9 @@
       const itemsInBag = result.selected.filter((sel) => sel.bag === i);
       const used = result.capacity_used_per_bag[i] || 0;
       const list = ui.el("ul", {}, itemsInBag.map((sel) => ui.el("li", {}, [
-        `${sel.item.name}　$${ui.fmtMoney(sel.item.price)}（${sel.item.bag_pct}%）` + (sel.item.is_requested ? " 🟡" : ""),
+        `${sel.item.name}　$${ui.fmtMoney(sel.item.price)}（${sel.item.bag_pct}%）`
+        + (sel.item.estimated ? "［暫估］" : "")
+        + (sel.item.is_requested ? " 🟡" : ""),
       ])));
       bagsWrap.appendChild(ui.el("div", { class: "bag-card" }, [
         ui.el("h4", {}, [`背包 ${i + 1}`]),
@@ -798,11 +1030,18 @@
         `未選入（容量不足或非最佳解）：${result.skipped.map((it) => it.name).join("、")}`,
       ]));
     }
+    if (result.excluded_cutter_items && result.excluded_cutter_items.length) {
+      box.appendChild(ui.el("div", { class: "warn-box" }, [
+        "未取得切割器，已排除一般 30% 物品："
+        + result.excluded_cutter_items.map((it) => it.name).join("、")
+        + "（郵局車例外）",
+      ]));
+    }
   }
 
   global.App = global.App || {};
   App.runs = {
     init, buildSightingsTable, makeSightingOpts, renderOptimizerWidget, reconcileSightingsTable,
-    findSwapPartner, swapPresumedLocations,
+    renderRunFieldsCard, findSwapPartner, swapPresumedLocations,
   };
 })(window);

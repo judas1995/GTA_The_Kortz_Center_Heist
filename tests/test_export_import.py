@@ -15,7 +15,7 @@ def test_export_contains_runs_and_sightings(conn):
     payload = services.export_data(conn)
     # REVIEW-4 L5：schema_version 3 開始額外帶 needs_review / has_shot；
     # MEDIUM-2（第五輪）schema_version 4 開始額外帶 review_reason。
-    assert payload["schema_version"] == 4
+    assert payload["schema_version"] == 5
     assert len(payload["runs"]) == 1
     exported_run = payload["runs"][0]
     assert exported_run["note"] == "test run"

@@ -120,8 +120,11 @@
 
   on("ws:primary", (data) => {
     if (!state.activeRun || data.run_id !== state.activeRun.id) return;
-    state.activeRun.primary_name = data.primary_name;
-    emit("activeRun", state.activeRun);
+    // 主目標名稱變動會連帶改變「同名歷史平均」；重抓完整 detail，不能只
+    // 在本地改 primary_name 而留下 price_comparison 與收益畫面過期。
+    state.refreshActiveRun().catch((e) => {
+      console.error("[state] 主目標更新後重新整理場次失敗", e);
+    });
   });
 
   // REVIEW-4 L6：點位/展品 CRUD（新增/改名/改池/刪除）本來完全沒有 WS

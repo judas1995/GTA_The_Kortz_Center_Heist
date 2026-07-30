@@ -330,10 +330,17 @@ def sighting_to_view(conn: sqlite3.Connection, sighting: dict[str, Any]) -> dict
         view["item_name"] = item["name"]
         view["item_bag_pct"] = item["bag_pct"]
         view["candidate_location_ids"] = db.get_item_location_ids(conn, item["id"])
+        view["price_comparison"] = item_price_comparison(
+            conn,
+            item_id=item["id"],
+            price=sighting["price"],
+            exclude_run_id=sighting["run_id"],
+        )
     else:
         view["item_name"] = None
         view["item_bag_pct"] = None
         view["candidate_location_ids"] = []
+        view["price_comparison"] = None
 
     location = (
         db.get_location(conn, sighting["location_id"]) if sighting.get("location_id") is not None else None
@@ -896,6 +903,93 @@ def record_sighting(
 # 統計
 # ---------------------------------------------------------------------------
 
+def _price_comparison(price: int, historical_prices: list[int]) -> Optional[dict[str, Any]]:
+    """把目前價格與一組有效歷史樣本比較。
+
+    百分比保留完整浮點精度給前端四捨五入顯示；平均值與樣本數也一起回傳，
+    讓 UI 可在 tooltip 呈現真正基準，不必重做計算。
+    """
+    valid = [int(value) for value in historical_prices if value and value > 0]
+    if price <= 0 or not valid:
+        return None
+    average = sum(valid) / len(valid)
+    return {
+        "percent": ((price - average) / average) * 100.0,
+        "sample_count": len(valid),
+        "average": average,
+    }
+
+
+def item_price_comparison(
+    conn: sqlite3.Connection, item_id: int, price: int, exclude_run_id: int
+) -> Optional[dict[str, Any]]:
+    rows = conn.execute(
+        """SELECT s.price
+           FROM sightings s
+           JOIN runs r ON r.id = s.run_id
+           WHERE s.item_id = ?
+             AND s.run_id <> ?
+             AND s.price > 0
+             AND r.ended_at IS NOT NULL""",
+        (item_id, exclude_run_id),
+    ).fetchall()
+    return _price_comparison(price, [row["price"] for row in rows])
+
+
+def primary_price_comparison(
+    conn: sqlite3.Connection, run: dict[str, Any]
+) -> Optional[dict[str, Any]]:
+    name = (run.get("primary_name") or "").strip()
+    price = int(run.get("primary_price") or 0)
+    if not name or price <= 0:
+        return None
+    rows = conn.execute(
+        """SELECT primary_price
+           FROM runs
+           WHERE id <> ?
+             AND ended_at IS NOT NULL
+             AND primary_name = ?
+             AND primary_price > 0""",
+        (run["id"], name),
+    ).fetchall()
+    # primary_price 永遠保存「基本價格」；每週首次的 4 倍只在收益時計入，
+    # 因此活動場次不會污染主目標的一般價格平均。
+    return _price_comparison(price, [row["primary_price"] for row in rows])
+
+
+def postal_van_price_comparison(
+    conn: sqlite3.Connection, run: dict[str, Any]
+) -> Optional[dict[str, Any]]:
+    if not run.get("postal_van_enabled") or not run.get("postal_van_price_confirmed"):
+        return None
+    price = int(run.get("postal_van_price") or 0)
+    rows = conn.execute(
+        """SELECT postal_van_price
+           FROM runs
+           WHERE id <> ?
+             AND ended_at IS NOT NULL
+             AND postal_van_enabled = 1
+             AND postal_van_price_confirmed = 1
+             AND postal_van_price > 0""",
+        (run["id"],),
+    ).fetchall()
+    return _price_comparison(price, [row["postal_van_price"] for row in rows])
+
+
+def run_economics_fields(conn: sqlite3.Connection, run: dict[str, Any]) -> dict[str, Any]:
+    """組裝 run 共用的布林、價格比較與主目標有效金額欄位。"""
+    primary_bonus = bool(run.get("primary_bonus_4x", 0))
+    return {
+        "primary_bonus_4x": primary_bonus,
+        "postal_van_enabled": bool(run.get("postal_van_enabled", 0)),
+        "postal_van_price_confirmed": bool(run.get("postal_van_price_confirmed", 0)),
+        "primary_effective_price": int(run.get("primary_price") or 0) * (4 if primary_bonus else 1),
+        "primary_price_comparison": primary_price_comparison(conn, run),
+        "postal_van_price_comparison": postal_van_price_comparison(conn, run),
+        "cutter_pending": run.get("cutter_mode") is None,
+    }
+
+
 def stats_items(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """每個 secondary 展品的出現次數 / 被指定次數 / 價格 min·avg·max / 占比 / CP 值。"""
     items = [it for it in db.list_items(conn) if it["type"] == "secondary"]
@@ -990,6 +1084,7 @@ def run_summary(conn: sqlite3.Connection, run: dict[str, Any]) -> dict[str, Any]
     sightings = db.list_sightings_by_run(conn, run["id"])
     total_value = sum(s["price"] for s in sightings)
     view = dict(run)
+    view.update(run_economics_fields(conn, run))
     view["sighting_count"] = len(sightings)
     view["total_value"] = total_value
     return view
@@ -998,6 +1093,7 @@ def run_summary(conn: sqlite3.Connection, run: dict[str, Any]) -> dict[str, Any]
 def run_detail(conn: sqlite3.Connection, run: dict[str, Any]) -> dict[str, Any]:
     sightings = db.list_sightings_by_run(conn, run["id"])
     view = dict(run)
+    view.update(run_economics_fields(conn, run))
     view["sightings"] = [sighting_to_view(conn, s) for s in sightings]
     view["sighting_count"] = len(sightings)
     view["total_value"] = sum(s["price"] for s in sightings)
@@ -1018,7 +1114,9 @@ def run_detail(conn: sqlite3.Connection, run: dict[str, Any]) -> dict[str, Any]:
 # 這個事實的 round-trip，方便使用者事後核對來源端的紀錄。
 # v4（MEDIUM-2）：額外帶 review_reason（見 REVIEW_REASON_* 常數），
 # round-trip「needs_review 是哪一種」這個訊號，跨機合併後不會消失。
-EXPORT_SCHEMA_VERSION = 4
+# v5：run 額外帶主目標 4 倍、切割器與郵局車的每場快照，讓收益可以完整
+# round-trip；舊格式缺少時匯入為保守的「切割器未設定、無郵局車」。
+EXPORT_SCHEMA_VERSION = 5
 
 
 def export_data(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -1054,7 +1152,24 @@ def export_data(conn: sqlite3.Connection) -> dict[str, Any]:
                 "review_reason": s.get("review_reason"),
             })
         out_runs.append({
-            **{k: run[k] for k in ("id", "started_at", "ended_at", "primary_name", "primary_price", "players", "note")},
+            **{
+                k: run[k]
+                for k in (
+                    "id",
+                    "started_at",
+                    "ended_at",
+                    "primary_name",
+                    "primary_price",
+                    "players",
+                    "note",
+                    "cutter_mode",
+                    "cutter_cost",
+                    "postal_van_price",
+                )
+            },
+            "primary_bonus_4x": bool(run.get("primary_bonus_4x", 0)),
+            "postal_van_enabled": bool(run.get("postal_van_enabled", 0)),
+            "postal_van_price_confirmed": bool(run.get("postal_van_price_confirmed", 0)),
             "uid": run.get("uid"),
             "sightings": out_sightings,
         })
@@ -1184,6 +1299,14 @@ def import_data(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, 
                     players=run_in.get("players", 1),
                     note=run_in.get("note", ""),
                     uid=incoming_uid,
+                    primary_bonus_4x=bool(run_in.get("primary_bonus_4x", False)),
+                    cutter_mode=run_in.get("cutter_mode"),
+                    cutter_cost=int(run_in.get("cutter_cost", 0) or 0),
+                    postal_van_enabled=bool(run_in.get("postal_van_enabled", False)),
+                    postal_van_price=int(run_in.get("postal_van_price", 120000) or 0),
+                    postal_van_price_confirmed=bool(
+                        run_in.get("postal_van_price_confirmed", False)
+                    ),
                     commit=False,
                 )
                 target_run_id = new_run["id"]

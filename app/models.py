@@ -62,9 +62,19 @@ class RunCreate(BaseModel):
 
 class RunUpdate(BaseModel):
     primary_name: Optional[str] = None
-    primary_price: Optional[int] = None
+    primary_price: Optional[int] = Field(default=None, ge=0)
+    primary_bonus_4x: Optional[bool] = None
     players: Optional[int] = Field(default=None, ge=1, le=8)
     note: Optional[str] = None
+    # NULL 只保留給升級前的歷史場次（「未設定」）；使用者一旦選擇，就只能是
+    # 免費任務、直接購買或不取得三種明確狀態。
+    cutter_mode: Optional[str] = Field(
+        default=None, pattern="^(free_mission|purchased|not_acquired)$"
+    )
+    cutter_cost: Optional[int] = Field(default=None, ge=0)
+    postal_van_enabled: Optional[bool] = None
+    postal_van_price: Optional[int] = Field(default=None, ge=0)
+    postal_van_price_confirmed: Optional[bool] = None
 
 
 # ---------------------------------------------------------------------------
@@ -140,6 +150,9 @@ class Settings(BaseModel):
     # 與 pydantic 驗證機制：不合法值 PUT /api/settings 時直接回 422，不會
     # 悄悄存進一個 app.ocr.engine 不認得的字串。
     ocr_engine: str = Field(default="rapidocr", pattern="^(rapidocr|windows)$")
+    # 新場次建立時保存快照；之後修改設定不會回頭改動既有場次。
+    cutter_purchase_cost: int = Field(default=70000, ge=0)
+    postal_van_default_price: int = Field(default=120000, ge=0)
 
 
 # ---------------------------------------------------------------------------
@@ -183,8 +196,16 @@ class ExportRun(BaseModel):
     ended_at: Optional[str] = None
     primary_name: Optional[str] = None
     primary_price: int = 0
+    primary_bonus_4x: bool = False
     players: int = 1
     note: str = ""
+    cutter_mode: Optional[str] = Field(
+        default=None, pattern="^(free_mission|purchased|not_acquired)$"
+    )
+    cutter_cost: int = 0
+    postal_van_enabled: bool = False
+    postal_van_price: int = 120000
+    postal_van_price_confirmed: bool = False
     sightings: list[ExportSighting] = Field(default_factory=list)
 
 

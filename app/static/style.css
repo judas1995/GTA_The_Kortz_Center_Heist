@@ -321,8 +321,22 @@ table tbody tr:hover { background: var(--panel-alt); }
 /* ---------------- run panel ---------------- */
 
 .run-header { display: flex; align-items: center; justify-content: space-between; }
+.run-header-actions { display: flex; align-items: center; gap: 8px; }
 .run-fields { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
 .run-fields .field.wide { grid-column: span 2; }
+.economics-fields .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-dim); }
+.economics-fields .checkbox-field { justify-content: flex-end; }
+.economics-fields .checkbox-field input { align-self: flex-start; width: 18px; height: 18px; }
+.economics-value { font-size: 15px; font-weight: 600; min-height: 34px; display: flex; align-items: center; }
+.postal-confirm-field > div { display: flex; align-items: center; gap: 6px; min-height: 34px; }
+.warn-inline { color: var(--warn); font-size: 11px; line-height: 1.35; }
+
+.price-cell { min-width: 145px; }
+.price-cell input { width: 100%; }
+.price-comparison { margin-top: 3px; font-size: 11px; line-height: 1.25; white-space: nowrap; }
+.price-comparison.positive { color: var(--good); }
+.price-comparison.negative { color: var(--bad); }
+.price-comparison.neutral { color: var(--text-dim); }
 
 .big-cta { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 60px 0; gap: 14px; }
 .big-cta .sub { color: var(--text-dim); font-size: 13px; }
@@ -330,6 +344,27 @@ table tbody tr:hover { background: var(--panel-alt); }
 .sightings-toolbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
 
 .optimizer-bags { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 10px; }
+.economics-summary {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(150px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.economics-summary > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 10px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-dim);
+  font-size: 11px;
+}
+.economics-summary strong { color: var(--text); font-size: 16px; }
+.economics-summary .economics-net,
+.economics-summary .economics-per-player { border-color: var(--gold); }
+.economics-summary .economics-per-player strong { font-size: 20px; }
 .bag-card { background: var(--panel-alt); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; min-width: 220px; flex: 1; }
 .bag-card h4 { margin: 0 0 6px; font-size: 13px; color: var(--text-dim); }
 .bag-card ul { margin: 0; padding-left: 18px; }

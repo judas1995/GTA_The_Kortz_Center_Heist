@@ -28,6 +28,7 @@ from app import config, db, models, optimizer, services
 from app import shots as shots_module
 from app.ocr import capture as ocr_capture
 from app.ocr import engine as ocr_engine
+from app.ocr import watcher as ocr_watcher
 from app.ocr.parser import parse_notifications
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -100,6 +101,12 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         conn = db.get_connection(db_path)
         try:
             config.load_preset(conn, base_dir)
+            # 產品規則：程式重開後不延續舊場次。無論上次是正常關閉、當機或
+            # 強制關窗，只要啟動時仍是 ended_at=NULL，就以本次啟動時間結束。
+            ended_count = db.end_all_active_runs(conn, services.now_iso())
+            if ended_count:
+                logger.info("程式啟動時自動結束 %s 筆未完成舊場次", ended_count)
+            ocr_watcher.pause_watcher()
         finally:
             conn.close()
         # M3：/api/sightings/ocr 是同步 endpoint（避免同步 sqlite 呼叫阻塞
@@ -275,7 +282,18 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
     def create_run(body: models.RunCreate, conn: sqlite3.Connection = Depends(get_conn)):
         if db.get_active_run(conn) is not None:
             raise HTTPException(409, "a run is already active")
-        return db.create_run(conn, started_at=services.now_iso(), players=body.players, note=body.note)
+        settings = config.load_settings(base_dir)
+        created = db.create_run(
+            conn,
+            started_at=services.now_iso(),
+            players=body.players,
+            note=body.note,
+            cutter_mode="purchased",
+            cutter_cost=int(settings.get("cutter_purchase_cost", 70000)),
+            postal_van_price=int(settings.get("postal_van_default_price", 120000)),
+        )
+        ocr_watcher.resume_watcher()
+        return services.run_detail(conn, created)
 
     @app.post("/api/runs/{run_id}/end")
     def end_run(run_id: int, conn: sqlite3.Connection = Depends(get_conn)):
@@ -285,23 +303,40 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         # L13：已經結束的場次再呼叫一次不應該悄悄把 ended_at 覆寫成新時間。
         if run.get("ended_at"):
             raise HTTPException(409, "run already ended")
+        # 先設暫停，避免結束請求與 watcher 正在進行的 OCR POST 競速。
+        ocr_watcher.pause_watcher()
         return db.end_run(conn, run_id, services.now_iso())
 
     @app.put("/api/runs/{run_id}")
     def update_run(run_id: int, body: models.RunUpdate, conn: sqlite3.Connection = Depends(get_conn)):
-        if db.get_run(conn, run_id) is None:
+        existing = db.get_run(conn, run_id)
+        if existing is None:
             raise HTTPException(404, "run not found")
         fields = body.model_dump(exclude_unset=True)
-        return db.update_run(conn, run_id, **fields)
+        # 郵局車實際改價才重新回到「暫估」。前端的 debounce 可能在使用者
+        # 按下「確認實際金額」後補送同一個值；同值請求不能反過來取消確認。
+        if (
+            "postal_van_price" in fields
+            and "postal_van_price_confirmed" not in fields
+            and int(fields["postal_van_price"]) != int(existing.get("postal_van_price") or 0)
+        ):
+            fields["postal_van_price_confirmed"] = False
+        if fields.get("postal_van_enabled") is False:
+            fields["postal_van_price_confirmed"] = False
+        updated = db.update_run(conn, run_id, **fields)
+        return services.run_detail(conn, updated)  # type: ignore[arg-type]
 
     @app.delete("/api/runs/{run_id}", status_code=204)
     def delete_run(run_id: int, conn: sqlite3.Connection = Depends(get_conn)):
         # 增補（截圖佐證）：db.delete_run 會把這個場次底下所有 sighting 一起
         # 刪掉，截圖檔案也要一併清掉——先把 uid 清單抓出來，等 DB 刪除成功後
         # 再刪檔（避免 DB 還沒確定刪除成功前就先破壞了檔案）。
+        deleting = db.get_run(conn, run_id)
         uids = [s["uid"] for s in db.list_sightings_by_run(conn, run_id)]
         if not db.delete_run(conn, run_id):
             raise HTTPException(404, "run not found")
+        if deleting is not None and deleting.get("ended_at") is None:
+            ocr_watcher.pause_watcher()
         shots_module.delete_shots(uids, base_dir)
         return None
 
@@ -490,6 +525,9 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         # （原本 async def 但內部全是同步阻塞呼叫，等於把整個伺服器卡住直到
         # 這次 DB 操作做完）。WebSocket 廣播（本來就是 async）改用
         # run_coroutine_threadsafe 排程回主事件迴圈執行。
+        if ocr_watcher.is_watcher_paused():
+            return {"recorded": False, "reason": "ocr paused"}
+
         result = services.record_sighting(
             conn,
             raw_name=body.raw_name,
@@ -648,20 +686,71 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         effective_players = players if players is not None else run["players"]
         sightings = db.list_sightings_by_run(conn, run_id)
         candidates = []
+        excluded_cutter_items = []
         for s in sightings:
             if s["item_id"] is None:
                 continue  # 未比對到展品，沒有 bag_pct，無法參與最佳化
             item = db.get_item(conn, s["item_id"])
             if item is None or item["type"] != "secondary":
                 continue  # 主目標不參與最佳化
-            candidates.append({
+            candidate = {
                 "uid": s["uid"],
                 "name": item["name"],
                 "price": s["price"],
                 "bag_pct": item["bag_pct"],
                 "is_requested": bool(s["is_requested"]),
-            })
-        return optimizer.optimize(candidates, players=effective_players)
+            }
+            # 未取得切割器時，一般 30% 物品無法帶走。紀錄本身仍保留在場次
+            # 與歷史統計，只從這次背包候選排除並回傳原因給 UI。
+            if run.get("cutter_mode") == "not_acquired" and abs(float(item["bag_pct"]) - 30.0) < 1e-9:
+                excluded_cutter_items.append(candidate)
+                continue
+            candidates.append(candidate)
+
+        if run.get("postal_van_enabled"):
+            candidates.append(
+                {
+                    "uid": f"postal-van:{run_id}",
+                    "name": "郵局車",
+                    "price": int(run.get("postal_van_price") or 0),
+                    "bag_pct": 30.0,
+                    "is_requested": False,
+                    "special_kind": "postal_van",
+                    "estimated": not bool(run.get("postal_van_price_confirmed")),
+                }
+            )
+
+        result = optimizer.optimize(candidates, players=effective_players)
+        secondary_value = int(result["total_value"])
+        primary_value = int(run.get("primary_price") or 0) * (
+            4 if run.get("primary_bonus_4x") else 1
+        )
+        applied_cutter_cost = (
+            int(run.get("cutter_cost") or 0)
+            if run.get("cutter_mode") == "purchased"
+            else 0
+        )
+        gross_value = primary_value + secondary_value
+        net_value = gross_value - applied_cutter_cost
+        selected_has_estimate = any(
+            selected["item"].get("estimated") for selected in result["selected"]
+        )
+        result.update(
+            {
+                "secondary_value": secondary_value,
+                "primary_value": primary_value,
+                "gross_value": gross_value,
+                "cutter_cost": applied_cutter_cost,
+                "net_value": net_value,
+                "per_player_value": net_value // effective_players,
+                "players": effective_players,
+                "has_estimates": selected_has_estimate,
+                "cutter_mode": run.get("cutter_mode"),
+                "cutter_pending": run.get("cutter_mode") is None,
+                "excluded_cutter_items": excluded_cutter_items,
+            }
+        )
+        return result
 
     # -----------------------------------------------------------------
     # export / import
@@ -740,7 +829,36 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         settings = config.load_settings(base_dir)
         engine_name = settings.get("ocr_engine", config.DEFAULT_SETTINGS["ocr_engine"])
         available, message = ocr_engine.is_ocr_available(engine_name=engine_name)
-        return {"engine": engine_name, "available": available, "message": message}
+        return {
+            "engine": engine_name,
+            "available": available,
+            "message": message,
+            "paused": ocr_watcher.is_watcher_paused(),
+        }
+
+    @app.get("/api/ocr/control")
+    def ocr_control_status(conn: sqlite3.Connection = Depends(get_conn)):
+        active = db.get_active_run(conn)
+        return {
+            "paused": ocr_watcher.is_watcher_paused(),
+            "active_run_id": active["id"] if active is not None else None,
+        }
+
+    @app.post("/api/ocr/pause")
+    def pause_ocr(conn: sqlite3.Connection = Depends(get_conn)):
+        active = db.get_active_run(conn)
+        if active is None:
+            raise HTTPException(409, "沒有進行中的場次")
+        ocr_watcher.pause_watcher()
+        return {"paused": True, "active_run_id": active["id"]}
+
+    @app.post("/api/ocr/resume")
+    def resume_ocr(conn: sqlite3.Connection = Depends(get_conn)):
+        active = db.get_active_run(conn)
+        if active is None:
+            raise HTTPException(409, "沒有進行中的場次")
+        ocr_watcher.resume_watcher()
+        return {"paused": False, "active_run_id": active["id"]}
 
     @app.get("/api/monitors")
     def list_monitors():

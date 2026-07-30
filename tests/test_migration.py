@@ -94,6 +94,12 @@ def test_legacy_db_is_upgraded_on_open_and_data_is_intact(tmp_path):
         assert runs[0]["note"] == "備份測試"
         # M8：既有 run 補上了一個新 uid（不是 NULL/空字串），且彼此不同。
         assert runs[0]["uid"]
+        # v8：舊場次無法推回當時的切割器取得方式，必須保守地維持未設定，
+        # 不能擅自套用新場次的 $70,000 購買預設。
+        assert runs[0]["cutter_mode"] is None
+        assert runs[0]["cutter_cost"] == 0
+        assert runs[0]["primary_bonus_4x"] == 0
+        assert runs[0]["postal_van_enabled"] == 0
 
         sightings = db.list_all_sightings(conn)
         assert len(sightings) == 1
@@ -144,6 +150,14 @@ def test_fresh_db_reaches_latest_schema_version(tmp_path):
         assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
         assert "uid" in cols
+        assert {
+            "primary_bonus_4x",
+            "cutter_mode",
+            "cutter_cost",
+            "postal_van_enabled",
+            "postal_van_price",
+            "postal_van_price_confirmed",
+        }.issubset(cols)
         cols_sightings = {row["name"] for row in conn.execute("PRAGMA table_info(sightings)").fetchall()}
         assert "needs_review" in cols_sightings
         assert "has_shot" in cols_sightings

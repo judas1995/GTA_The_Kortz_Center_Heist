@@ -130,6 +130,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # ``app.models.Settings.ocr_engine`` 用 pattern 驗證，不合法值 PUT 時
     # 直接 422。
     "ocr_engine": "rapidocr",
+    # 每場建立時保存快照；之後改設定不回溯修改歷史收益。
+    "cutter_purchase_cost": 70000,
+    "postal_van_default_price": 120000,
 }
 
 

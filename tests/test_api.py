@@ -93,6 +93,242 @@ def test_ocr_sighting_discarded_without_active_run(tmp_path):
         assert resp.json()["recorded"] is False
 
 
+def test_new_run_snapshots_economics_settings_and_defaults_to_purchased_cutter(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        saved = client.put(
+            "/api/settings",
+            json={
+                "cutter_purchase_cost": 70000,
+                "postal_van_default_price": 120000,
+            },
+        )
+        assert saved.status_code == 200
+
+        run = client.post("/api/runs", json={"players": 2}).json()
+        assert run["cutter_mode"] == "purchased"
+        assert run["cutter_cost"] == 70000
+        assert run["postal_van_enabled"] is False
+        assert run["postal_van_price"] == 120000
+        assert run["postal_van_price_confirmed"] is False
+        assert run["primary_bonus_4x"] is False
+
+        # 全域設定之後改掉，不得回溯改動這一場的快照。
+        client.put(
+            "/api/settings",
+            json={
+                "cutter_purchase_cost": 80000,
+                "postal_van_default_price": 130000,
+            },
+        )
+        unchanged = client.get(f"/api/runs/{run['id']}").json()
+        assert unchanged["cutter_cost"] == 70000
+        assert unchanged["postal_van_price"] == 120000
+
+
+def test_optimizer_includes_primary_bonus_cutter_cost_postal_van_and_per_player(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        loc = client.post(
+            "/api/locations",
+            json={"name": "B1F-A", "floor": "B1F"},
+        ).json()
+        thirty = client.post(
+            "/api/items",
+            json={
+                "name": "一般 30% 物品",
+                "location_ids": [loc["id"]],
+                "bag_pct": 30,
+                "type": "secondary",
+            },
+        ).json()
+        seventy = client.post(
+            "/api/items",
+            json={
+                "name": "一般 70% 物品",
+                "location_ids": [loc["id"]],
+                "bag_pct": 70,
+                "type": "secondary",
+            },
+        ).json()
+        run = client.post("/api/runs", json={"players": 2}).json()
+        client.post(
+            "/api/sightings",
+            json={"run_id": run["id"], "item_id": thirty["id"], "price": 130000},
+        )
+        client.post(
+            "/api/sightings",
+            json={"run_id": run["id"], "item_id": seventy["id"], "price": 200000},
+        )
+        client.put(
+            f"/api/runs/{run['id']}",
+            json={
+                "primary_name": "測試主目標",
+                "primary_price": 100000,
+                "primary_bonus_4x": True,
+                "postal_van_enabled": True,
+                "postal_van_price": 150000,
+            },
+        )
+
+        purchased = client.get(f"/api/optimizer/{run['id']}").json()
+        # 2 個背包可把 30 + 70 + 郵局車 30 全帶走。
+        assert purchased["secondary_value"] == 480000
+        assert purchased["primary_value"] == 400000
+        assert purchased["gross_value"] == 880000
+        assert purchased["cutter_cost"] == 70000
+        assert purchased["net_value"] == 810000
+        assert purchased["per_player_value"] == 405000
+        assert purchased["has_estimates"] is True
+
+        client.put(
+            f"/api/runs/{run['id']}",
+            json={"players": 1, "cutter_mode": "not_acquired"},
+        )
+        no_cutter = client.get(f"/api/optimizer/{run['id']}").json()
+        selected_names = {row["item"]["name"] for row in no_cutter["selected"]}
+        assert selected_names == {"郵局車", "一般 70% 物品"}
+        assert [row["name"] for row in no_cutter["excluded_cutter_items"]] == ["一般 30% 物品"]
+        assert no_cutter["cutter_cost"] == 0
+        assert no_cutter["net_value"] == 750000
+        assert no_cutter["per_player_value"] == 750000
+
+
+def test_price_comparison_uses_other_ended_runs_and_excludes_unconfirmed_postal(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        item = client.post(
+            "/api/items",
+            json={"name": "女公爵", "bag_pct": 20, "type": "secondary"},
+        ).json()
+
+        for price in (100000, 200000):
+            run = client.post("/api/runs", json={"players": 1}).json()
+            client.put(
+                f"/api/runs/{run['id']}",
+                json={
+                    "primary_name": "最後的放縱",
+                    "primary_price": price,
+                    "postal_van_enabled": True,
+                    "postal_van_price": price,
+                    "postal_van_price_confirmed": True,
+                },
+            )
+            client.post(
+                "/api/sightings",
+                json={"run_id": run["id"], "item_id": item["id"], "price": price},
+            )
+            client.post(f"/api/runs/{run['id']}/end")
+
+        current = client.post("/api/runs", json={"players": 1}).json()
+        client.put(
+            f"/api/runs/{current['id']}",
+            json={
+                "primary_name": "最後的放縱",
+                "primary_price": 180000,
+                "postal_van_enabled": True,
+                "postal_van_price": 120000,
+            },
+        )
+        client.post(
+            "/api/sightings",
+            json={"run_id": current["id"], "item_id": item["id"], "price": 180000},
+        )
+        detail = client.get(f"/api/runs/{current['id']}").json()
+
+        item_cmp = detail["sightings"][0]["price_comparison"]
+        assert item_cmp["sample_count"] == 2
+        assert item_cmp["average"] == 150000
+        assert round(item_cmp["percent"]) == 20
+
+        primary_cmp = detail["primary_price_comparison"]
+        assert primary_cmp["sample_count"] == 2
+        assert primary_cmp["average"] == 150000
+        assert round(primary_cmp["percent"]) == 20
+
+        # 暫估郵局車不顯示比較；明確確認後才使用兩筆已結束樣本。
+        assert detail["postal_van_price_comparison"] is None
+        confirmed = client.put(
+            f"/api/runs/{current['id']}",
+            json={"postal_van_price_confirmed": True},
+        ).json()
+        postal_cmp = confirmed["postal_van_price_comparison"]
+        assert postal_cmp["sample_count"] == 2
+        assert postal_cmp["average"] == 150000
+        assert round(postal_cmp["percent"]) == -20
+
+        # 確認按鈕和輸入框的 debounce 可能相鄰送出相同價格；同值不得
+        # 取消確認，只有真的改價才要回到暫估。
+        same_price = client.put(
+            f"/api/runs/{current['id']}",
+            json={"postal_van_price": 120000},
+        ).json()
+        assert same_price["postal_van_price_confirmed"] is True
+        changed_price = client.put(
+            f"/api/runs/{current['id']}",
+            json={"postal_van_price": 125000},
+        ).json()
+        assert changed_price["postal_van_price_confirmed"] is False
+
+
+def test_ocr_pause_resume_and_run_lifecycle(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        assert client.get("/api/ocr/control").json()["paused"] is True
+        run = client.post("/api/runs", json={"players": 1}).json()
+        assert client.get("/api/ocr/control").json() == {
+            "paused": False,
+            "active_run_id": run["id"],
+        }
+
+        assert client.post("/api/ocr/pause").json()["paused"] is True
+        blocked = client.post(
+            "/api/sightings/ocr",
+            json={
+                "raw_name": "暫停時不該記錄",
+                "price": 123,
+                "is_requested": False,
+                "is_primary": False,
+            },
+        ).json()
+        assert blocked == {"recorded": False, "reason": "ocr paused"}
+
+        assert client.post("/api/ocr/resume").json()["paused"] is False
+        recorded = client.post(
+            "/api/sightings/ocr",
+            json={
+                "raw_name": "恢復後可以記錄",
+                "price": 456,
+                "is_requested": False,
+                "is_primary": False,
+            },
+        ).json()
+        assert recorded["recorded"] is True
+
+        client.post(f"/api/runs/{run['id']}/end")
+        assert client.get("/api/ocr/control").json()["paused"] is True
+
+
+def test_app_startup_automatically_ends_old_active_run(tmp_path):
+    from app import db
+
+    conn = db.get_connection(tmp_path / "data" / "heist.db")
+    old = db.create_run(
+        conn,
+        started_at="2026-07-30T20:00:00",
+        cutter_mode="purchased",
+        cutter_cost=70000,
+    )
+    conn.close()
+
+    client = make_client(tmp_path)
+    with client:
+        assert client.get("/api/runs/active").json() is None
+        ended = client.get(f"/api/runs/{old['id']}").json()
+        assert ended["ended_at"] is not None
+        assert client.get("/api/ocr/control").json()["paused"] is True
+
+
 def test_calibration_screenshot(tmp_path, monkeypatch):
     """不實際擷取真實螢幕（避免 CI/無顯示器環境不穩定），改用假圖驗證回傳格式。
 
