@@ -213,7 +213,11 @@ def check_zhconv() -> bool:
 def find_free_port(start: int = DEFAULT_PORT, tries: int = 200) -> int:
     for port in range(start, start + tries):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # Do not enable SO_REUSEADDR for this availability probe.  On
+            # Windows it can let this temporary socket bind a port already
+            # owned by another listener, while uvicorn's real socket then
+            # fails with WinError 10048.  A plain bind matches the launch
+            # decision we actually need: occupied means try the next port.
             try:
                 s.bind((HOST, port))
             except OSError:

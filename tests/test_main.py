@@ -4,7 +4,36 @@ watcher 無條件啟動）。不牽涉真的 uvicorn/webbrowser——用 monkeyp
 """
 from __future__ import annotations
 
+import socket
+
 import main
+
+
+def _find_adjacent_bindable_ports() -> int:
+    """Let the OS choose a candidate base port whose successor is also free.
+
+    The test below needs a real listener on ``base`` and expects the next
+    candidate to be ``base + 1``.  Never assume the developer machine leaves
+    8765/8766 unused, and reject 65535 so the successor cannot overflow the
+    TCP port range.
+    """
+    for _ in range(100):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((main.HOST, 0))
+            base = probe.getsockname()[1]
+
+        if base >= 65535:
+            continue
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as successor:
+            try:
+                successor.bind((main.HOST, base + 1))
+            except OSError:
+                continue
+
+        return base
+
+    raise AssertionError("could not find adjacent bindable local test ports")
 
 
 # ---------------------------------------------------------------------------
@@ -83,3 +112,29 @@ def test_launch_after_ready_does_not_crash_when_watcher_start_fails(monkeypatch)
     monkeypatch.setattr(ocr_module, "start_watcher", _boom)
 
     main.launch_after_ready(port=8765, ocr_available=True)  # 不應該拋出例外
+
+
+# ---------------------------------------------------------------------------
+# B16：預設 port 被占用時要選下一個，不可被 Windows SO_REUSEADDR 誤判。
+# ---------------------------------------------------------------------------
+
+def test_find_free_port_skips_a_reuseaddr_listener_then_reuses_it():
+    """Windows 上舊 probe 也開 SO_REUSEADDR，會把同樣開啟此選項的既有
+    listener 誤判為可用，直到 uvicorn 真正 bind 才以 WinError 10048 結束。
+
+    因此 holder 明確重現那個 Windows socket 條件；若把 production probe
+    mutation 回舊的 SO_REUSEADDR，Windows 會錯回傳 base（這個 assertion
+    失敗）。動態挑選相鄰可 bind 的 port，避免假設 8765/8766 在任何開發機
+    都空閒；finally 確保即使 assertion 失敗也釋放 holder。
+    """
+    base = _find_adjacent_bindable_ports()
+    holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        holder.bind((main.HOST, base))
+        holder.listen(1)
+        assert main.find_free_port(base, tries=2) == base + 1
+    finally:
+        holder.close()
+
+    assert main.find_free_port(base, tries=1) == base
