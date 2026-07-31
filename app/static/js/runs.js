@@ -30,6 +30,10 @@
   // 再有第二條各自為政的 DOM 更新路徑。
   let renderedRunId = null;
   let refs = null;
+  // 偵察紀錄排序是畫面狀態，不寫回 sighting / DB。場次頁與統計歷史各自
+  // 持有一份 state（歷史那份由 stats.js 傳入），所以切換頁籤、重新抓取
+  // active run，甚至重建這張表時都不會把使用者選的排序洗掉。
+  const activeSightingSort = { key: null, direction: 0 };
 
   function init() {
     state.on("activeRun", render);
@@ -430,7 +434,11 @@
   // 資料已經在 payload 裡）。未比對到展品或 bag_pct 是 0/null/undefined 一律
   // 顯示「—」。
   function sightingCpValue(s) {
-    if (!s.item_bag_pct) return null; // 涵蓋 null / undefined / 0
+    // 0 占比沒有可比較的 CP；字串／NaN／Infinity 也不是合法數值，排序時
+    // 會和其他缺值一樣固定排在最後。
+    if (typeof s.price !== "number" || !Number.isFinite(s.price)
+      || typeof s.item_bag_pct !== "number" || !Number.isFinite(s.item_bag_pct)
+      || s.item_bag_pct === 0) return null;
     const cp = s.price / s.item_bag_pct;
     return Number.isFinite(cp) ? cp : null;
   }
@@ -471,8 +479,11 @@
   // 直接把這兩個欄位也納入訊號比較安全、不必依賴這個巧合。
   function sightingSignature(s) {
     return [
-      s.price, s.item_id, s.item_name, s.item_bag_pct, s.is_requested, s.recorded_at, s.has_shot,
-      s.location_id, s.location_presumed, s.location_source, s.location_conflict,
+      s.price, s.item_id, s.item_name, s.raw_text, s.item_bag_pct,
+      s.item_requires_two_players, s.item_requires_cutter,
+      s.is_requested, s.recorded_at, s.has_shot, s.source,
+      s.location_id, s.location_name, s.location_floor,
+      s.location_presumed, s.location_source, s.location_conflict,
       s.needs_review, s.review_reason,
       s.price_comparison && s.price_comparison.percent,
       s.price_comparison && s.price_comparison.sample_count,
@@ -598,41 +609,281 @@
     return ui.el("td", { class: "location-cell" }, children);
   }
 
-  function buildSightingsTable(sightings, opts) {
-    opts = opts || {};
-    const table = ui.el("table", {}, [
-      ui.el("thead", {}, [
-        ui.el("tr", {}, ["時間", "點位", "展品", "價格", "占比", "CP值", "指定", "佐證", "來源", ""].map((h) => ui.el("th", {}, [h]))),
-      ]),
-    ]);
-    const tbody = ui.el("tbody", {});
-    (sightings || []).slice().reverse().forEach((s) => {
-      tbody.appendChild(buildSightingRow(s, opts, tbody));
-    });
-    table.appendChild(tbody);
-    return table;
+  // 偵察紀錄的 11 個「資料欄」都能排序；最後的操作欄刻意不放在這個清單。
+  // key 不是 payload 欄位名稱時（例如 location / item / cp），由
+  // sightingSortValue() 集中處理，避免畫面文字與排序規則各自演化。
+  const SIGHTING_SORT_COLUMNS = [
+    { key: "recorded_at", label: "時間", kind: "date" },
+    { key: "location", label: "點位", kind: "text" },
+    { key: "item", label: "展品", kind: "text" },
+    { key: "requires_two_players", label: "雙人", kind: "boolean" },
+    { key: "requires_cutter", label: "切割器", kind: "boolean" },
+    { key: "price", label: "價格", kind: "number" },
+    { key: "item_bag_pct", label: "占比", kind: "number" },
+    { key: "cp", label: "CP", kind: "number" },
+    { key: "is_requested", label: "指定", kind: "boolean" },
+    { key: "has_shot", label: "佐證", kind: "boolean" },
+    { key: "source", label: "來源", kind: "text" },
+  ];
+  const sightingTextCollator = new Intl.Collator("zh-Hant", {
+    numeric: true,
+    sensitivity: "base",
+  });
+
+  function createSightingSortState() {
+    return { key: null, direction: 0 };
   }
 
-  // 增補（第二輪 review H-1/H-2/M-1/M-2）：共用 reconcile。以 uid 為 key
-  // 比對 desired（state 目前活著的 sightings，新到舊排序）跟 DOM 現有的
-  // <tr data-uid> 集合：
-  //  - state 有、DOM 沒有 → 插入這一列；
-  //  - DOM 有、state 沒有 → 移除（這正是 H-1/H-2 的幽靈列成因——資料已經
-  //    不在了，就算這列剛好被使用者聚焦中也照樣移除，留著只會讓使用者對一
-  //    筆早就 404 的紀錄操作，比丟失一個反正也救不回來的編輯更糟）；
-  //  - 兩邊都有但關鍵欄位（price/item_id/item_name/item_bag_pct/
-  //    is_requested/recorded_at）不同 → 就地替換這一列——除非使用者正在
-  //    這一列輸入（M-2：跳過，留到下次 reconcile 或使用者 blur 後自然同步，
-  //    不打斷正在打的字）；
-  //  - 同時把 DOM 順序調整成跟 desired 一致（只搬移既有節點、不重建，
-  //    不影響其他列的輸入焦點/游標位置）。
-  function reconcileSightingsTable(tableWrap, sightings, opts) {
-    if (!tableWrap) return;
-    const tbody = tableWrap.querySelector("tbody");
-    if (!tbody) return;
-    opts = opts || {};
+  function sightingSortIndicator(sortState, key) {
+    if (sortState.key !== key || !sortState.direction) return "";
+    return sortState.direction > 0 ? " ▲" : " ▼";
+  }
 
-    const ordered = (sightings || []).slice().reverse();
+  function sightingSortAria(sortState, key) {
+    if (sortState.key !== key || !sortState.direction) return "none";
+    return sortState.direction > 0 ? "ascending" : "descending";
+  }
+
+  function sightingSortDescription(sortState, key) {
+    if (sortState.key !== key || !sortState.direction) return "原始順序";
+    return sortState.direction > 0 ? "升冪" : "降冪";
+  }
+
+  function advanceSightingSort(sortState, key) {
+    if (sortState.key !== key) {
+      sortState.key = key;
+      sortState.direction = 1;
+    } else if (sortState.direction === 0) {
+      sortState.direction = 1;
+    } else if (sortState.direction > 0) {
+      sortState.direction = -1;
+    } else {
+      sortState.key = null;
+      sortState.direction = 0;
+    }
+    return sortState;
+  }
+
+  function nonEmptySightingText(value) {
+    return typeof value === "string" && value.trim() ? value : null;
+  }
+
+  function sightingLocationLabel(s) {
+    const name = nonEmptySightingText(s.location_name);
+    const floor = nonEmptySightingText(s.location_floor);
+    if (name) return floor ? `${name}（${floor}）` : name;
+    const location = typeof state.locationById === "function"
+      ? state.locationById(s.location_id) : null;
+    if (!location) return null;
+    const fallbackName = nonEmptySightingText(location.name);
+    if (!fallbackName) return null;
+    const fallbackFloor = nonEmptySightingText(location.floor);
+    return fallbackFloor ? `${fallbackName}（${fallbackFloor}）` : fallbackName;
+  }
+
+  function sightingItemLabel(s) {
+    return nonEmptySightingText(s.item_name) || nonEmptySightingText(s.raw_text);
+  }
+
+  // 展品資格是 item master 的即時資料。active run 已由 state.js 同步；歷史
+  // 展開明細沒有常駐 WS payload，這裡建立一個短命 view，讓它也能立刻依主檔
+  // 排序／顯示。這個函式絕不改動 API 回傳的 sighting 或原本的陣列。
+  function sightingWithCurrentEligibility(s) {
+    if (!s || typeof s !== "object" || typeof state.itemById !== "function") return s;
+    if (s.item_id === null || s.item_id === undefined) {
+      if (s.item_requires_two_players === null && s.item_requires_cutter === null) return s;
+      return Object.assign({}, s, {
+        item_requires_two_players: null,
+        item_requires_cutter: null,
+      });
+    }
+    const item = state.itemById(s.item_id);
+    if (!item) {
+      if (s.item_requires_two_players === null && s.item_requires_cutter === null) return s;
+      return Object.assign({}, s, {
+        item_requires_two_players: null,
+        item_requires_cutter: null,
+      });
+    }
+    const twoPlayers = !!item.requires_two_players;
+    const cutter = !!item.requires_cutter;
+    if (s.item_requires_two_players === twoPlayers && s.item_requires_cutter === cutter) return s;
+    return Object.assign({}, s, {
+      item_requires_two_players: twoPlayers,
+      item_requires_cutter: cutter,
+    });
+  }
+
+  function finiteSightingNumber(value) {
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+  }
+
+  function sightingSortValue(s, column) {
+    switch (column.key) {
+      case "recorded_at": {
+        const text = nonEmptySightingText(s.recorded_at);
+        const value = text ? Date.parse(text) : NaN;
+        return Number.isFinite(value) ? value : null;
+      }
+      case "location":
+        return sightingLocationLabel(s);
+      case "item":
+        return sightingItemLabel(s);
+      case "requires_two_players":
+        return typeof s.item_requires_two_players === "boolean" ? s.item_requires_two_players : null;
+      case "requires_cutter":
+        return typeof s.item_requires_cutter === "boolean" ? s.item_requires_cutter : null;
+      case "price":
+      case "item_bag_pct":
+        return finiteSightingNumber(s[column.key]);
+      case "cp":
+        return sightingCpValue(s);
+      case "is_requested":
+      case "has_shot":
+        return typeof s[column.key] === "boolean" ? s[column.key] : null;
+      case "source":
+        return nonEmptySightingText(s.source);
+      default:
+        return null;
+    }
+  }
+
+  function compareSightingSortValues(a, b, column) {
+    if (column.kind === "text") return sightingTextCollator.compare(a, b);
+    // boolean 在 JS 中可安全轉 0/1：false < true；數字／時間直接相減。
+    return Number(a) - Number(b);
+  }
+
+  // 原始順序是既有程式的 sightings.slice().reverse()（新到舊）。decorated
+  // index 是最後一道穩定性保證：相等值與缺值不會因瀏覽器 sort 實作而跳列。
+  function sortedSightings(sightings, sortState) {
+    const original = (Array.isArray(sightings) ? sightings : []).slice().reverse();
+    if (!sortState || !sortState.key || !sortState.direction) {
+      return original.map(sightingWithCurrentEligibility);
+    }
+    const column = SIGHTING_SORT_COLUMNS.find((candidate) => candidate.key === sortState.key);
+    if (!column) return original.map(sightingWithCurrentEligibility);
+    return original.map((source, originalIndex) => {
+      const sighting = sightingWithCurrentEligibility(source);
+      return { sighting, originalIndex, value: sightingSortValue(sighting, column) };
+    }).sort((a, b) => {
+      const aMissing = a.value === null;
+      const bMissing = b.value === null;
+      // 缺值不論升冪／降冪都在最後；false 與 0 的 value 都不是 null。
+      if (aMissing || bMissing) {
+        if (aMissing && bMissing) return a.originalIndex - b.originalIndex;
+        return aMissing ? 1 : -1;
+      }
+      const comparison = compareSightingSortValues(a.value, b.value, column);
+      if (comparison === 0) return a.originalIndex - b.originalIndex;
+      return comparison * sortState.direction;
+    }).map((entry) => entry.sighting);
+  }
+
+  function sightingRequirementCell(value) {
+    const text = value === true ? "是" : (value === false ? "否" : "—");
+    return ui.el("td", { class: "sighting-requirement" }, [text]);
+  }
+
+  function tableFromSightingContainer(container) {
+    if (!container) return null;
+    if (container.tagName === "TABLE" || container.tag === "table") return container;
+    return typeof container.querySelector === "function" ? container.querySelector("table") : null;
+  }
+
+  function buildSightingSortHeader(table) {
+    const refs = {};
+    const headerCells = SIGHTING_SORT_COLUMNS.map((column) => {
+      const button = ui.el("button", {
+        type: "button",
+        class: "sighting-sort-button",
+        title: `以${column.label}排序（原始 → 升冪 → 降冪 → 原始）`,
+        onclick: () => {
+          advanceSightingSort(table._sightingSortState, column.key);
+          // 表頭按鈕本身不 replace：鍵盤按 Enter／Space 觸發 click 後，焦點
+          // 仍留在同一個按鈕，使用者可連續完成三段式切換。
+          syncSightingSortHeader(table);
+          reconcileSightingsTableElement(
+            table,
+            table._sightingLatestSightings,
+            table._sightingOpts,
+          );
+        },
+      }, [column.label]);
+      const th = ui.el("th", {
+        class: "sighting-sort-header",
+        scope: "col",
+      }, [button]);
+      refs[column.key] = { th, button, column };
+      return th;
+    });
+    headerCells.push(ui.el("th", {
+      class: "sighting-actions-header",
+      scope: "col",
+    }, ["操作"]));
+    table._sightingSortHeaderRefs = refs;
+    return ui.el("thead", {}, [ui.el("tr", {}, headerCells)]);
+  }
+
+  function syncSightingSortHeader(table) {
+    const sortState = table._sightingSortState;
+    const fingerprint = `${sortState.key || ""}|${sortState.direction || 0}`;
+    const existing = table.querySelector("thead");
+    if (!existing || !table._sightingSortHeaderRefs) {
+      const next = buildSightingSortHeader(table);
+      if (existing) existing.replaceWith(next); else table.insertBefore(next, table.firstChild || null);
+      // 新建 header 沒有沿用舊 DOM；即使 sort state 沒變，也必須補齊文字、
+      // class 與 aria-* 屬性。
+      table._sightingSortHeaderFingerprint = null;
+    }
+    if (table._sightingSortHeaderFingerprint === fingerprint) return;
+
+    SIGHTING_SORT_COLUMNS.forEach((column) => {
+      const ref = table._sightingSortHeaderRefs[column.key];
+      const active = sortState.key === column.key && !!sortState.direction;
+      ref.th.className = "sighting-sort-header" + (active ? " sort-active" : "");
+      ref.th.setAttribute("aria-sort", sightingSortAria(sortState, column.key));
+      ref.button.className = "sighting-sort-button" + (active ? " sort-active" : "");
+      ref.button.setAttribute(
+        "aria-label",
+        `以${column.label}排序，目前${sightingSortDescription(sortState, column.key)}`,
+      );
+      ref.button.textContent = column.label + sightingSortIndicator(sortState, column.key);
+    });
+    table._sightingSortHeaderFingerprint = fingerprint;
+  }
+
+  function rememberSightingTableState(table, sightings, opts) {
+    const nextOpts = opts || table._sightingOpts || {};
+    table._sightingOpts = nextOpts;
+    table._sightingLatestSightings = Array.isArray(sightings) ? sightings : [];
+    table._sightingSortState = nextOpts.sortState || table._sightingSortState || createSightingSortState();
+  }
+
+  function deferFocusedSightingRestore(tr, table) {
+    if (tr._sightingFocusoutRestore) return;
+    const listener = () => {
+      // addEventListener({ once:true }) 是瀏覽器行為；額外做 identity guard，
+      // 讓測試用的極簡 DOM（可能忽略 once option）也不會累積重複 restore。
+      if (tr._sightingFocusoutRestore !== listener) return;
+      tr._sightingFocusoutRestore = null;
+      Promise.resolve().then(() => {
+        if (!table || !table._sightingLatestSightings) return;
+        reconcileSightingsTableElement(table, table._sightingLatestSightings, table._sightingOpts);
+      });
+    };
+    tr._sightingFocusoutRestore = listener;
+    tr.addEventListener("focusout", listener, { once: true });
+  }
+
+  function reconcileSightingsTableElement(table, sightings, opts) {
+    if (!table) return;
+    rememberSightingTableState(table, sightings, opts);
+    syncSightingSortHeader(table);
+    const tbody = table.querySelector("tbody");
+    if (!tbody) return;
+    const effectiveOpts = table._sightingOpts;
+    const ordered = sortedSightings(table._sightingLatestSightings, table._sightingSortState);
     const byUid = new Map(ordered.map((s) => [s.uid, s]));
 
     Array.from(tbody.querySelectorAll("tr[data-uid]")).forEach((tr) => {
@@ -641,19 +892,40 @@
 
     ordered.forEach((s, i) => {
       let tr = tbody.querySelector(`tr[data-uid="${CSS.escape(s.uid)}"]`);
+      const focused = tr && tr.contains(document.activeElement);
       if (!tr) {
-        tr = buildSightingRow(s, opts, tbody);
-      } else if (!tr.contains(document.activeElement)) {
-        if (tr.dataset.sig !== sightingSignature(s)) {
-          const newTr = buildSightingRow(s, opts, tbody);
-          tr.replaceWith(newTr);
-          tr = newTr;
-        }
+        tr = buildSightingRow(s, effectiveOpts, tbody);
+      } else if (!focused && tr.dataset.sig !== sightingSignature(s)) {
+        const newTr = buildSightingRow(s, effectiveOpts, tbody);
+        tr.replaceWith(newTr);
+        tr = newTr;
       }
-      if (tr.contains(document.activeElement)) return; // M-2：聚焦中的列連位置都不動
+      if (focused || tr.contains(document.activeElement)) {
+        // 不能在使用者輸入時 replace / 搬動該列；失焦後用目前最新資料與
+        // sort state 補一次 reconcile，避免它永遠留在排序前的位置。
+        deferFocusedSightingRestore(tr, table);
+        return;
+      }
       const refNode = tbody.children[i];
       if (refNode !== tr) tbody.insertBefore(tr, refNode || null);
     });
+  }
+
+  function buildSightingsTable(sightings, opts) {
+    opts = opts || {};
+    const table = ui.el("table", {});
+    rememberSightingTableState(table, sightings, opts);
+    syncSightingSortHeader(table);
+    table.appendChild(ui.el("tbody", {}));
+    reconcileSightingsTableElement(table, sightings, opts);
+    return table;
+  }
+
+  // 增補（第二輪 review H-1/H-2/M-1/M-2）：共用 reconcile。以 uid 為 key
+  // 比對 desired（state 目前活著的 sightings）跟 DOM 現有的 <tr> 集合。排序
+  // 僅搬動既有 DOM 節點，永不改寫傳入的 sightings 陣列／物件。
+  function reconcileSightingsTable(tableWrap, sightings, opts) {
+    reconcileSightingsTableElement(tableFromSightingContainer(tableWrap), sightings, opts);
   }
 
   function buildSightingRow(s, opts, ownerTbody) {
@@ -788,6 +1060,8 @@
       ui.el("td", {}, [ui.fmtTime(s.recorded_at)]),
       buildLocationCell(s, opts, replaceRow),
       ui.el("td", {}, [nameCell]),
+      sightingRequirementCell(s.item_requires_two_players),
+      sightingRequirementCell(s.item_requires_cutter),
       ui.el("td", {}, [priceCell]),
       ui.el("td", {}, [s.item_bag_pct !== null && s.item_bag_pct !== undefined ? s.item_bag_pct + "%" : "-"]),
       ui.el("td", { class: "mono" }, [cpCellText(s)]),
@@ -807,6 +1081,7 @@
   // 自然跟上——完全不必重新整個 GET 一次 /api/runs/{id}。
   function makeSightingOpts() {
     return {
+      sortState: activeSightingSort,
       // 增補（共用輪換池與位置推定）：找對調夥伴要看「同一場次目前所有
       // sighting」，不是只看這一列自己——場次頁的資料來源就是
       // state.activeRun.sightings。
@@ -1135,5 +1410,6 @@
   App.runs = {
     init, buildSightingsTable, makeSightingOpts, renderOptimizerWidget, reconcileSightingsTable,
     renderRunFieldsCard, findSwapPartner, swapPresumedLocations,
+    createSightingSortState, advanceSightingSort, sortedSightings,
   };
 })(window);

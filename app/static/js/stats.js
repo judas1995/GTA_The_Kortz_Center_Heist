@@ -17,7 +17,12 @@
   let expandedRunId = null;
   let expandedRunDetail = null;
   let expandedOptimizerRecalculate = null;
+  let expandRequest = null;
+  let expandRequestToken = 0;
   let runRowRefs = {}; // run_id -> { tr, countCell, totalCell }
+  // 統計歷史的明細表與進行中場次各有獨立排序記憶；activate()/收合/換場
+  // 都不重設，讓使用者回來後仍看到同一個排序選擇。
+  const historySightingSort = { key: null, direction: 0 };
 
   function init() {
     // L-7：統計頁本身雖然沒有即時性要求（切換到此分頁時由 main.js 呼叫
@@ -37,6 +42,13 @@
     const generation = ++activateGeneration;
     const revisionAtStart = catalogRevision;
     const container = document.getElementById("stats-content");
+    // 任何先前展開的 detail GET 都不能在新一輪 activate 後插回舊 DOM。
+    // 先使它失效並清空 row refs，後續回應還會再檢查 generation + node identity。
+    invalidateExpandRequest();
+    expandedRunId = null;
+    expandedRunDetail = null;
+    expandedOptimizerRecalculate = null;
+    runRowRefs = {};
     container.innerHTML = "載入中…";
     try {
       const [itemStats, locStats, runs] = await Promise.all([
@@ -47,11 +59,6 @@
       if (generation !== activateGeneration) return;
       cachedItemStats = itemStats;
       itemsEditMode = false;
-      expandedRunId = null;
-      expandedRunDetail = null;
-      expandedOptimizerRecalculate = null;
-      runRowRefs = {};
-
       container.innerHTML = "";
       container.appendChild(ui.el("h2", { class: "section-title" }, ["展品總表 / CP 值排名"]));
       itemsSectionEl = renderItemsSection();
@@ -221,6 +228,10 @@
   function handleItemsCatalog(items) {
     catalogRevision += 1;
     reconcileItemsCatalog(items);
+    // 歷史場次的明細是展開時抓到的快照；排序／顯示用的資格旗標卻是
+    // item master 即時事實。runs.js 會以不變的 view 套入最新旗標，這裡只
+    // 需重跑同一張表的 reconcile，就能保留 row/focus 並依現有排序重排。
+    reconcileExpandedSightingTable();
   }
 
   function restoreReadOnlyItemSort() {
@@ -665,13 +676,21 @@
     // "sightingLive"，此時 state.activeRun.sightings 已經是最新的，直接拿來
     // 當這個展開明細的資料來源即可。
     expandedRunDetail.sightings = state.activeRun.sightings;
+    reconcileExpandedSightingTable();
+    updateRunRowCells(expandedRunId, expandedRunDetail);
+  }
+
+  function reconcileExpandedSightingTable() {
+    if (expandedRunId === null || !expandedRunDetail || !App.runs) return;
     const detailTr = document.querySelector(`tr.run-detail-row[data-run-id="${expandedRunId}"]`);
     if (!detailTr) return;
-    const tableWrap = detailTr.querySelector(".table-wrap");
-    if (tableWrap) {
-      App.runs.reconcileSightingsTable(tableWrap, expandedRunDetail.sightings, makeRunDetailSightingOpts({ id: expandedRunId }));
-    }
-    updateRunRowCells(expandedRunId, expandedRunDetail);
+    const tableWrap = detailTr.querySelector(".run-detail-sightings-table");
+    if (!tableWrap) return;
+    App.runs.reconcileSightingsTable(
+      tableWrap,
+      expandedRunDetail.sightings || [],
+      makeRunDetailSightingOpts({ id: expandedRunId }),
+    );
   }
 
   // 這個場次的明細表格用的 opts：更新/刪除都只動這一列，並同步（a）本地
@@ -681,6 +700,7 @@
   function makeRunDetailSightingOpts(run) {
     const activeOpts = App.runs.makeSightingOpts();
     return {
+      sortState: historySightingSort,
       // 增補（共用輪換池與位置推定）：對調夥伴要在「這個展開明細場次目前
       // 的所有 sighting」裡找，不是進行中場次的 state.activeRun。
       getSightings: () => (expandedRunDetail && expandedRunDetail.id === run.id ? expandedRunDetail.sightings : []) || [],
@@ -690,6 +710,7 @@
         }
         updateRunRowCells(run.id, expandedRunDetail);
         if (expandedOptimizerRecalculate) expandedOptimizerRecalculate();
+        reconcileExpandedSightingTable();
         if (state.activeRun && state.activeRun.id === run.id) activeOpts.onRowDeleted(deleted);
       },
       onRowUpdated: (updated) => {
@@ -700,6 +721,7 @@
         }
         updateRunRowCells(run.id, expandedRunDetail);
         if (expandedOptimizerRecalculate) expandedOptimizerRecalculate();
+        reconcileExpandedSightingTable();
         if (state.activeRun && state.activeRun.id === run.id) activeOpts.onRowUpdated(updated);
       },
     };
@@ -773,6 +795,7 @@
   }
 
   function removeRunRow(runId) {
+    if (expandRequest && expandRequest.runId === runId) invalidateExpandRequest();
     const ref = runRowRefs[runId];
     if (ref) { ref.tr.remove(); delete runRowRefs[runId]; }
     const detailTr = document.querySelector(`tr.run-detail-row[data-run-id="${runId}"]`);
@@ -784,37 +807,86 @@
     }
   }
 
+  function invalidateExpandRequest() {
+    expandRequestToken += 1;
+    expandRequest = null;
+  }
+
+  function isCurrentExpandRequest(request) {
+    return expandRequest === request
+      && request.token === expandRequestToken
+      && request.generation === activateGeneration;
+  }
+
+  function isCurrentExpandRow(request) {
+    const ref = runRowRefs[request.runId];
+    if (!ref || ref.tr !== request.row) return false;
+    // isConnected 在瀏覽器必定存在；保留 undefined fallback 讓簡單測試 DOM
+    // 也能驗證「目前 runRowRefs 的同一個節點」這個更重要的條件。
+    return request.row.isConnected === undefined || request.row.isConnected;
+  }
+
+  function closeExpandedRun() {
+    if (expandedRunId !== null) {
+      const detailTr = document.querySelector(`tr.run-detail-row[data-run-id="${expandedRunId}"]`);
+      if (detailTr) detailTr.remove();
+    }
+    expandedRunId = null;
+    expandedRunDetail = null;
+    expandedOptimizerRecalculate = null;
+  }
+
   async function toggleExpand(run) {
     const ref = runRowRefs[run.id];
     if (!ref) return;
 
+    // 同一列在 detail GET 飛行期間被快速連點時，第二次不會再送 request；
+    // 也不把它解讀成取消，第一個請求成功後仍會正常展開。
+    if (expandRequest
+      && expandRequest.runId === run.id
+      && expandRequest.generation === activateGeneration
+      && expandRequest.row === ref.tr) {
+      return expandRequest.promise;
+    }
+    // 切到另一列時，舊的 deferred 回應只能自行結束，不可插入 detail row。
+    if (expandRequest) invalidateExpandRequest();
+
     if (expandedRunId === run.id) {
-      const detailTr = document.querySelector(`tr.run-detail-row[data-run-id="${run.id}"]`);
-      if (detailTr) detailTr.remove();
-      expandedRunId = null;
-      expandedRunDetail = null;
-      expandedOptimizerRecalculate = null;
+      closeExpandedRun();
       return;
     }
 
-    if (expandedRunId !== null) {
-      const prevTr = document.querySelector(`tr.run-detail-row[data-run-id="${expandedRunId}"]`);
-      if (prevTr) prevTr.remove();
-      expandedRunId = null;
-      expandedRunDetail = null;
-      expandedOptimizerRecalculate = null;
-    }
+    if (expandedRunId !== null) closeExpandedRun();
 
-    let detail;
+    const request = {
+      runId: run.id,
+      row: ref.tr,
+      generation: activateGeneration,
+      token: ++expandRequestToken,
+      promise: null,
+    };
+    const load = (async () => {
+      let detail;
+      try {
+        detail = await App.api.getRun(run.id);
+      } catch (e) {
+        if (isCurrentExpandRequest(request)) ui.toast("載入明細失敗：" + e.message, "error");
+        return;
+      }
+      // await 期間可能已 activate、刪除場次、改點另一列或重建歷史表格。
+      // 所有情況都只丟棄舊回應，不能讓它在 detached row 後面生成幽靈明細。
+      if (!isCurrentExpandRequest(request) || !isCurrentExpandRow(request)) return;
+      expandedRunId = run.id;
+      expandedRunDetail = detail;
+      ref.tr.after(buildRunDetailRow(run, detail));
+    })();
+    request.promise = load;
+    expandRequest = request;
     try {
-      detail = await App.api.getRun(run.id);
-    } catch (e) {
-      ui.toast("載入明細失敗：" + e.message, "error");
-      return;
+      await load;
+    } finally {
+      if (expandRequest === request) expandRequest = null;
     }
-    expandedRunId = run.id;
-    expandedRunDetail = detail;
-    ref.tr.after(buildRunDetailRow(run, detail));
   }
 
   function buildRunDetailRow(run, detail) {
@@ -836,7 +908,7 @@
     const body = ui.el("div", {}, [
       ui.el("h2", { class: "section-title" }, ["場次收益資料（可事後修正）"]),
       fieldsCard,
-      ui.el("div", { class: "table-wrap" }, [table]),
+      ui.el("div", { class: "table-wrap run-detail-sightings-table" }, [table]),
       ui.el("h2", { class: "section-title" }, ["背包建議（可切換人數重新計算，不影響本場次記錄的人數）"]),
       optimizerWidget,
     ]);

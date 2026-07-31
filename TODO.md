@@ -53,12 +53,12 @@
   - Commit：`feat(ui): expose item player and cutter eligibility flags`（功能 commit 必須包含本項測試）。
   - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 4 次 finding 修正往復，第五輪 Review 通過。
 
-- [ ] **5. 進行中／歷史偵察的全欄位三段式排序**
+- [x] **5. 進行中／歷史偵察的全欄位三段式排序**
   - 依賴：1。
   - 範圍：讓進行中與歷史 sightings 表的所有資料欄——時間、點位、展品、雙人才能搶、需要切割器、價格、占比、CP 值、指定、佐證、來源（不含操作欄）——都可排序。每欄點擊順序必須是原始 → 升冪 → 降冪 → 原始；`null`／空值永遠置後、同值保持穩定順序。live OCR、新增／編輯／刪除後保留目前排序並重新依其排序；進行中表與歷史表的 sort state 必須彼此獨立。
   - 驗收：兩張表每個列出的資料欄都通過三態、型別、null-last 與 stable-tie 測試；live OCR、手動編輯與刪除均不重設排序；切換／重載不造成資料遺失或兩張表互相污染排序狀態；本項排序測試通過。
   - Commit：`feat(sightings): add tri-state sorting to all data columns`（功能 commit 必須包含本項測試）。
-  - 實際模型紀錄：Plan = pending；Execute = pending；Review = pending；仲裁／finding 往復 = pending。
+  - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 1 次 finding 修正往復，第二輪 Review 通過。
 
 - [ ] **6. 四方案比較表與可展開背包明細**
   - 依賴：3、4。
