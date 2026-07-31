@@ -329,6 +329,10 @@ def sighting_to_view(conn: sqlite3.Connection, sighting: dict[str, Any]) -> dict
     if item is not None:
         view["item_name"] = item["name"]
         view["item_bag_pct"] = item["bag_pct"]
+        # 展品資格是主檔的即時事實，不是偵察當下的快照；後續修正主檔時，
+        # 同一筆 sighting 的 view 應自動反映最新值。
+        view["item_requires_two_players"] = item["requires_two_players"]
+        view["item_requires_cutter"] = item["requires_cutter"]
         view["candidate_location_ids"] = db.get_item_location_ids(conn, item["id"])
         view["price_comparison"] = item_price_comparison(
             conn,
@@ -339,6 +343,8 @@ def sighting_to_view(conn: sqlite3.Connection, sighting: dict[str, Any]) -> dict
     else:
         view["item_name"] = None
         view["item_bag_pct"] = None
+        view["item_requires_two_players"] = None
+        view["item_requires_cutter"] = None
         view["candidate_location_ids"] = []
         view["price_comparison"] = None
 
@@ -1029,6 +1035,8 @@ def stats_items(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "location_ids": location_ids,
             "location_names": location_names,
             "bag_pct": bag_pct,
+            "requires_two_players": item["requires_two_players"],
+            "requires_cutter": item["requires_cutter"],
             "sighting_count": count,
             "requested_count": requested_count,
             "price_min": price_min,

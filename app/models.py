@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt, field_validator
 
 
 # ---------------------------------------------------------------------------
@@ -40,6 +40,8 @@ class ItemCreate(BaseModel):
     # 計算跟著錯亂。上下界收斂在這裡（建立/更新兩個入口都要）。
     bag_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     type: str = Field(default="secondary", pattern="^(secondary|primary)$")
+    requires_two_players: bool = False
+    requires_cutter: bool = False
 
 
 class ItemUpdate(BaseModel):
@@ -49,6 +51,15 @@ class ItemUpdate(BaseModel):
     location_ids: Optional[list[int]] = None
     bag_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
     type: Optional[str] = Field(default=None, pattern="^(secondary|primary)$")
+    requires_two_players: Optional[bool] = None
+    requires_cutter: Optional[bool] = None
+
+    @field_validator("requires_two_players", "requires_cutter", mode="before")
+    @classmethod
+    def eligibility_flags_must_not_be_null(cls, value):
+        if value is None:
+            raise ValueError("item eligibility flags cannot be null")
+        return value
 
 
 # ---------------------------------------------------------------------------
@@ -56,7 +67,7 @@ class ItemUpdate(BaseModel):
 # ---------------------------------------------------------------------------
 
 class RunCreate(BaseModel):
-    players: int = Field(default=1, ge=1, le=8)
+    players: StrictInt = Field(default=1, ge=1, le=4)
     note: str = ""
 
 
@@ -64,7 +75,7 @@ class RunUpdate(BaseModel):
     primary_name: Optional[str] = None
     primary_price: Optional[int] = Field(default=None, ge=0)
     primary_bonus_4x: Optional[bool] = None
-    players: Optional[int] = Field(default=None, ge=1, le=8)
+    players: Optional[StrictInt] = Field(default=None, ge=1, le=4)
     note: Optional[str] = None
     # NULL 只保留給升級前的歷史場次（「未設定」）；使用者一旦選擇，就只能是
     # 免費任務、直接購買或不取得三種明確狀態。
@@ -75,6 +86,13 @@ class RunUpdate(BaseModel):
     postal_van_enabled: Optional[bool] = None
     postal_van_price: Optional[int] = Field(default=None, ge=0)
     postal_van_price_confirmed: Optional[bool] = None
+
+    @field_validator("players", mode="before")
+    @classmethod
+    def players_must_not_be_null(cls, value):
+        if value is None:
+            raise ValueError("players cannot be null")
+        return value
 
 
 # ---------------------------------------------------------------------------

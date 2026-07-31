@@ -217,3 +217,69 @@ def test_reapply_new_format_locations_array_is_exhaustive(conn, tmp_path):
     config.reapply_preset(conn, tmp_path)
 
     assert db.get_item_location_ids(conn, item["id"]) == [a1["id"]],         "新格式的 locations 陣列是完整宣告，應覆寫成 preset 指定的池"
+
+
+# ---------------------------------------------------------------------------
+# v9：展品資格旗標 preset 相容語意
+# ---------------------------------------------------------------------------
+
+def test_load_preset_item_eligibility_flags_default_independently(conn, tmp_path):
+    _write_preset(tmp_path, {
+        "locations": [],
+        "items": [
+            {"name": "兩欄都缺", "bag_pct": 10.0},
+            {"name": "只帶雙人", "bag_pct": 10.0, "requires_two_players": True},
+            {"name": "只帶切割器", "bag_pct": 10.0, "requires_cutter": True},
+        ],
+    })
+
+    config.load_preset(conn, tmp_path)
+
+    assert db.get_item_by_name(conn, "兩欄都缺")["requires_two_players"] is False
+    assert db.get_item_by_name(conn, "兩欄都缺")["requires_cutter"] is False
+    assert db.get_item_by_name(conn, "只帶雙人")["requires_two_players"] is True
+    assert db.get_item_by_name(conn, "只帶雙人")["requires_cutter"] is False
+    assert db.get_item_by_name(conn, "只帶切割器")["requires_two_players"] is False
+    assert db.get_item_by_name(conn, "只帶切割器")["requires_cutter"] is True
+
+
+def test_reapply_preset_item_eligibility_flags_only_overwrites_explicit_keys(conn, tmp_path):
+    db.create_item(
+        conn,
+        name="既有展品",
+        requires_two_players=True,
+        requires_cutter=True,
+    )
+
+    # 兩個 key 都缺：既有主檔設定完全保留。
+    _write_preset(tmp_path, {"locations": [], "items": [{"name": "既有展品"}]})
+    config.reapply_preset(conn, tmp_path)
+    existing = db.get_item_by_name(conn, "既有展品")
+    assert existing["requires_two_players"] is True
+    assert existing["requires_cutter"] is True
+
+    # 每一欄獨立覆寫，另一欄沒有 key 時不得被預設 false 蓋掉。
+    _write_preset(tmp_path, {
+        "locations": [],
+        "items": [{"name": "既有展品", "requires_two_players": False}],
+    })
+    config.reapply_preset(conn, tmp_path)
+    existing = db.get_item_by_name(conn, "既有展品")
+    assert existing["requires_two_players"] is False
+    assert existing["requires_cutter"] is True
+
+    # 新 item 缺少的 key 則各自視為 false。
+    _write_preset(tmp_path, {
+        "locations": [],
+        "items": [
+            {"name": "既有展品", "requires_cutter": False},
+            {"name": "新展品", "requires_cutter": True},
+        ],
+    })
+    config.reapply_preset(conn, tmp_path)
+    existing = db.get_item_by_name(conn, "既有展品")
+    created = db.get_item_by_name(conn, "新展品")
+    assert existing["requires_two_players"] is False
+    assert existing["requires_cutter"] is False
+    assert created["requires_two_players"] is False
+    assert created["requires_cutter"] is True

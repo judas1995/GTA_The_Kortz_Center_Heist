@@ -297,6 +297,25 @@ def _migrate_v8_run_economics(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_v9_item_eligibility_flags(conn: sqlite3.Connection) -> None:
+    """v8 -> v9：展品主檔新增組隊與切割器資格旗標。
+
+    這兩個欄位刻意只存在於 ``items`` 主檔，不寫進 sightings 快照：使用者
+    更正展品規則後，進行中與歷史清單都應反映最新主檔。SQLite 對既有列套用
+    ``NOT NULL DEFAULT 0``，因此既有展品一律安全地維持 false；每欄先檢查，
+    讓 migration 在意外重跑時仍是冪等的。
+    """
+    columns = _column_names(conn, "items")
+    if "requires_two_players" not in columns:
+        conn.execute(
+            "ALTER TABLE items ADD COLUMN requires_two_players INTEGER NOT NULL DEFAULT 0"
+        )
+    if "requires_cutter" not in columns:
+        conn.execute(
+            "ALTER TABLE items ADD COLUMN requires_cutter INTEGER NOT NULL DEFAULT 0"
+        )
+
+
 # 版本號 -> 升級函式。升級到版本 N 的函式負責把資料庫從「版本 N-1 的形狀」
 # 改成「版本 N 的形狀」。
 _MIGRATIONS = {
@@ -307,9 +326,10 @@ _MIGRATIONS = {
     6: _migrate_v6_location_source_and_conflict,
     7: _migrate_v7_add_sighting_review_reason,
     8: _migrate_v8_run_economics,
+    9: _migrate_v9_item_eligibility_flags,
 }
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def _connect(db_path: PathLike) -> sqlite3.Connection:
@@ -474,7 +494,7 @@ def list_items_for_location(conn: sqlite3.Connection, location_id: int) -> list[
     loc_map = _item_location_ids_map(conn)
     for it in items:
         it["location_ids"] = loc_map.get(it["id"], [])
-        _strip_legacy_item_location_id(it)
+        _item_to_view(it)
     return items
 
 
@@ -501,7 +521,7 @@ def set_item_locations(
 # items
 # ---------------------------------------------------------------------------
 
-def _strip_legacy_item_location_id(item: dict[str, Any]) -> dict[str, Any]:
+def _item_to_view(item: dict[str, Any]) -> dict[str, Any]:
     """L3：``items.location_id`` 是 v4 之前「展品隸屬單一點位」的舊事實
     來源，v5 之後不再讀取也不再寫入（見 ``item_locations`` 表），但值仍
     留在資料庫欄位裡（永遠是升級當下回填 ``item_locations`` 前的舊值，
@@ -510,6 +530,8 @@ def _strip_legacy_item_location_id(item: dict[str, Any]) -> dict[str, Any]:
     停用、可能過期的值。展品的所屬點位一律看 ``location_ids``（複數，
     來自 item_locations），這裡把這個死欄位從回傳的 dict 中拿掉。"""
     item.pop("location_id", None)
+    item["requires_two_players"] = bool(item.get("requires_two_players", 0))
+    item["requires_cutter"] = bool(item.get("requires_cutter", 0))
     return item
 
 
@@ -519,7 +541,7 @@ def list_items(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     loc_map = _item_location_ids_map(conn)
     for it in items:
         it["location_ids"] = loc_map.get(it["id"], [])
-        _strip_legacy_item_location_id(it)
+        _item_to_view(it)
     return items
 
 
@@ -528,7 +550,7 @@ def get_item(conn: sqlite3.Connection, item_id: int) -> Optional[dict[str, Any]]
     row = _row(cur.fetchone())
     if row is not None:
         row["location_ids"] = get_item_location_ids(conn, item_id)
-        _strip_legacy_item_location_id(row)
+        _item_to_view(row)
     return row
 
 
@@ -537,7 +559,7 @@ def get_item_by_name(conn: sqlite3.Connection, name: str) -> Optional[dict[str, 
     row = _row(cur.fetchone())
     if row is not None:
         row["location_ids"] = get_item_location_ids(conn, row["id"])
-        _strip_legacy_item_location_id(row)
+        _item_to_view(row)
     return row
 
 
@@ -547,14 +569,18 @@ def create_item(
     location_ids: Optional[list[int]] = None,
     bag_pct: float = 0.0,
     type_: str = "secondary",
+    requires_two_players: bool = False,
+    requires_cutter: bool = False,
     commit: bool = True,
 ) -> dict[str, Any]:
     # 增補（共用輪換池）：items.location_id 這個舊欄位不再寫入（一律留
     # NULL），展品所屬的點位只透過 item_locations 這張 join table 表達，
     # 一個展品可以一次屬於多個（或 0 個）點位的輪換池。
     cur = conn.execute(
-        "INSERT INTO items (name, bag_pct, type) VALUES (?, ?, ?)",
-        (name, bag_pct, type_),
+        """INSERT INTO items
+           (name, bag_pct, type, requires_two_players, requires_cutter)
+           VALUES (?, ?, ?, ?, ?)""",
+        (name, bag_pct, type_, 1 if requires_two_players else 0, 1 if requires_cutter else 0),
     )
     item_id = cur.lastrowid
     if location_ids:
@@ -575,8 +601,11 @@ def update_item(
     # 前者以外的情況而跳過更新（None 才代表沒帶；[] 是合法的「清空」）。
     _UNSET = object()
     location_ids = fields.pop("location_ids", _UNSET)
-    allowed = {"name", "bag_pct", "type"}
+    allowed = {"name", "bag_pct", "type", "requires_two_players", "requires_cutter"}
     updates = {k: v for k, v in fields.items() if k in allowed}
+    for bool_field in ("requires_two_players", "requires_cutter"):
+        if bool_field in updates:
+            updates[bool_field] = 1 if updates[bool_field] else 0
     if updates:
         set_clause = ", ".join(f"{k} = ?" for k in updates)
         values = list(updates.values()) + [item_id]
@@ -614,7 +643,7 @@ def list_items_by_type(conn: sqlite3.Connection, type_: str) -> list[dict[str, A
     loc_map = _item_location_ids_map(conn)
     for it in items:
         it["location_ids"] = loc_map.get(it["id"], [])
-        _strip_legacy_item_location_id(it)
+        _item_to_view(it)
     return items
 
 

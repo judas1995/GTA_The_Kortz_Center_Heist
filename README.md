@@ -334,6 +334,10 @@ A: 可以，把 `KortzHeistTracker.exe` 連同旁邊的 `data/` 資料夾一起�
 
 以下給需要自己改程式碼或重新打包的人看，一般使用者不需要。
 
+原始碼的開發與測試除了 Python 環境外，還需要 **Node.js 18 或更新版本**，且
+`node` 指令必須可從 `PATH` 直接執行。這只影響開發測試，不是執行已打包 exe
+的需求。本次完整驗證使用 Node.js v22.21.0；18+ 都是支援範圍，並非限定該版。
+
 ### 開發環境設置（`uv venv`，增補：更換 rec 模型為 PP-OCRv6 後改用）
 
 PP-OCRv6 需要 `onnxruntime >= 1.19`，本專案的開發機是**跨專案共用**的
@@ -366,9 +370,17 @@ uv pip install -r requirements.txt
 
 ### 跑測試
 
+完整驗證指令如下：
+
 ```
 .venv\Scripts\python.exe -m pytest -q
+node --check app/static/js/runs.js
+git diff --check
 ```
+
+Pytest 內含一個可執行的 JavaScript／DOM 行為 harness，會透過 `node` 驗證
+玩家人數輸入的顯示值與送出值一致。它只使用 Node.js 內建的 `assert`、`fs`
+與 `vm` 模組，不需要 `npm install`，也不需要額外的 `node_modules`。
 
 （沒有用 `uv venv` 的舊流程：`pip install -r requirements.txt` 後
 `python -m pytest -q`，但升級 onnxruntime 之後不建議再對系統環境這樣做，

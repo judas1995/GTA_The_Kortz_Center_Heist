@@ -18,7 +18,7 @@ import uuid
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
@@ -212,7 +212,13 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
             if db.get_location(conn, loc_id) is None:
                 raise HTTPException(404, f"location {loc_id} not found")
         created = db.create_item(
-            conn, name=body.name, location_ids=body.location_ids, bag_pct=body.bag_pct, type_=body.type
+            conn,
+            name=body.name,
+            location_ids=body.location_ids,
+            bag_pct=body.bag_pct,
+            type_=body.type,
+            requires_two_players=body.requires_two_players,
+            requires_cutter=body.requires_cutter,
         )
         _broadcast_from_thread({"type": "catalog", "data": {"reason": "item_created"}})
         return created
@@ -673,7 +679,9 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
     @app.get("/api/optimizer/{run_id}")
     def get_optimizer(
         run_id: int,
-        players: Optional[int] = Query(default=None, ge=1, le=8),
+        # Query parameters arrive as text at the HTTP boundary. Model the exact
+        # accepted wire format so values such as "2.0" cannot be coerced to 2.
+        players: Annotated[Optional[str], Query(pattern=r"^[1-4]$")] = None,
         conn: sqlite3.Connection = Depends(get_conn),
     ):
         # 增補（第二輪需求 #3）：?players=N 讓使用者對「歷史場次」用不同人數
@@ -683,7 +691,7 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         run = db.get_run(conn, run_id)
         if run is None:
             raise HTTPException(404, "run not found")
-        effective_players = players if players is not None else run["players"]
+        effective_players = int(players) if players is not None else run["players"]
         sightings = db.list_sightings_by_run(conn, run_id)
         candidates = []
         excluded_cutter_items = []

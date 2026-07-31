@@ -104,6 +104,21 @@
     if (input.value !== str) input.value = str;
   }
 
+  function normalizePlayers(value, fallback) {
+    const parsed = parseInt(value, 10);
+    const fallbackValue = parseInt(fallback, 10);
+    const validFallback = Number.isFinite(fallbackValue)
+      ? Math.max(1, Math.min(4, fallbackValue))
+      : 1;
+    return Number.isFinite(parsed) ? Math.max(1, Math.min(4, parsed)) : validFallback;
+  }
+
+  function normalizePlayersInput(input, fallback) {
+    const normalized = normalizePlayers(input.value, fallback);
+    input.value = String(normalized);
+    return normalized;
+  }
+
   function statsText(run) {
     return `已記錄 ${run.sighting_count || 0} 件，總值 $${ui.fmtMoney(run.total_value || 0)}`;
   }
@@ -155,7 +170,9 @@
     const primaryBonusCb = ui.el("input", { type: "checkbox" });
     primaryBonusCb.checked = !!run.primary_bonus_4x;
     const primaryEffective = ui.el("div", { class: "text-gold economics-value" });
-    const playersInput = ui.el("input", { type: "number", min: "1", max: "8", value: run.players || 1 });
+    const playersInput = ui.el("input", {
+      type: "number", min: "1", max: "4", step: "1", value: normalizePlayers(run.players, 1),
+    });
     const noteInput = ui.el("input", { type: "text", value: run.note || "" });
 
     const cutterSelect = ui.el("select", {}, cutterModeOptions(run.cutter_mode));
@@ -201,10 +218,18 @@
     primaryPriceInput.addEventListener("input", (ev) => savePrimaryPrice(ev.target.value));
     primaryBonusCb.addEventListener("change", () => persist({ primary_bonus_4x: primaryBonusCb.checked }));
     const savePlayers = ui.debounce(
-      (value) => persist({ players: Math.max(1, Math.min(8, parseInt(value, 10) || 1)) }), 500
+      (value) => persist({ players: value }), 500
     );
     const saveNote = ui.debounce((value) => persist({ note: value }), 500);
-    playersInput.addEventListener("input", (ev) => savePlayers(ev.target.value));
+    const normalizeAndSavePlayers = () => {
+      const normalized = normalizePlayersInput(playersInput, current.players);
+      return savePlayers(normalized);
+    };
+    // 不在 input 階段送出：0/5/小數/空值仍在編輯時若先被 clamp 後送出，
+    // 畫面會暫時保留原字串，造成「看到 5、實際已存 4」。change/blur 時先
+    // 同步 DOM，再以同一個值送出；debounce 會合併同一次離焦的兩個事件。
+    playersInput.addEventListener("change", normalizeAndSavePlayers);
+    playersInput.addEventListener("blur", normalizeAndSavePlayers);
     noteInput.addEventListener("input", (ev) => saveNote(ev.target.value));
 
     cutterSelect.addEventListener("change", () => {
@@ -245,7 +270,7 @@
       primaryBonusCb.checked = !!updated.primary_bonus_4x;
       primaryEffective.textContent = `計入收益：$${ui.fmtMoney(updated.primary_effective_price || 0)}`;
       updatePriceComparison(primaryComparison, updated.primary_price_comparison);
-      setValueIfNotFocused(playersInput, updated.players || 1);
+      setValueIfNotFocused(playersInput, normalizePlayers(updated.players, 1));
       setValueIfNotFocused(noteInput, updated.note || "");
 
       cutterSelect.value = updated.cutter_mode || "";
@@ -360,7 +385,7 @@
     // H-3：live=true 表示這是「進行中場次」自己的 widget——人數輸入框要
     // 隨 run.players 的最新值同步（見 updateActiveRun），且計算時的 fallback
     // 一律讀當下的 state.activeRun.players（getter，而不是這裡的閉包快照）。
-    wrap.appendChild(renderOptimizerWidget(run.id, run.players || 1, { live: true, out }));
+    wrap.appendChild(renderOptimizerWidget(run.id, normalizePlayers(run.players, 1), { live: true, out }));
 
     return wrap;
   }
@@ -372,7 +397,9 @@
     // H-3：背包建議 widget 的人數輸入框不屬於上面那組欄位，是獨立的
     // what-if 輸入框，但使用者若還沒動過它，應該跟著 run.players 的最新值走
     // （未聚焦才改，理由同上——避免蓋掉使用者正在打的 what-if 數字）。
-    if (out.optimizerPlayersInput) setValueIfNotFocused(out.optimizerPlayersInput, run.players || 1);
+    if (out.optimizerPlayersInput) {
+      setValueIfNotFocused(out.optimizerPlayersInput, normalizePlayers(run.players, 1));
+    }
 
     const count = run.sightings ? run.sightings.length : 0;
     out.sightingsCount.textContent = `共 ${count} 筆`;
@@ -923,7 +950,8 @@
     const live = !!opts.live;
     const card = ui.el("div", { class: "card" });
     const playersInput = ui.el("input", {
-      type: "number", min: "1", max: "8", value: defaultPlayers || 1, style: "width:70px;",
+      type: "number", min: "1", max: "4", step: "1",
+      value: normalizePlayers(defaultPlayers, 1), style: "width:70px;",
     });
     // L-2：原本固定用 id="optimizer-result"——場次頁的進行中場次 widget 跟
     // 統計頁展開的歷史場次 widget 可能同時存在於 DOM（分頁只是 display:none
@@ -932,13 +960,20 @@
     const calculateBtn = ui.el("button", { class: "btn btn-primary" }, ["重新計算"]);
     let requestSequence = 0;
 
+    function fallbackPlayers() {
+      return live && state.activeRun
+        ? normalizePlayers(state.activeRun.players, 1)
+        : normalizePlayers(defaultPlayers, 1);
+    }
+
     async function calculate() {
       const sequence = ++requestSequence;
       calculateBtn.disabled = true;
       resultBox.innerHTML = "計算中…";
       try {
-        const liveDefault = live && state.activeRun ? (state.activeRun.players || 1) : (defaultPlayers || 1);
-        const players = Math.max(1, Math.min(8, parseInt(playersInput.value, 10) || liveDefault));
+        // 任何計算入口（自動 debounce、按鈕、外部 recalculate）都先把輸入框
+        // 正規化成真正要送出的 1–4 整數，杜絕顯示值與 query 值不同步。
+        const players = normalizePlayersInput(playersInput, fallbackPlayers());
         const result = await App.api.optimize(runId, players);
         // 多個快速變更可能讓舊請求晚回；只有最後一次結果可以覆蓋畫面。
         if (sequence === requestSequence) renderOptimizerResult(resultBox, result, players);
@@ -954,6 +989,12 @@
     const scheduleCalculate = ui.debounce(calculate, 180);
     calculateBtn.addEventListener("click", calculate);
     playersInput.addEventListener("input", scheduleCalculate);
+    const normalizeAndCalculate = () => {
+      normalizePlayersInput(playersInput, fallbackPlayers());
+      return scheduleCalculate();
+    };
+    playersInput.addEventListener("change", normalizeAndCalculate);
+    playersInput.addEventListener("blur", normalizeAndCalculate);
 
     card.appendChild(ui.el("div", { class: "optimizer-toolbar" }, [
       ui.el("label", { class: "field-inline" }, ["人數", playersInput]),
@@ -961,7 +1002,7 @@
     ]));
     card.appendChild(resultBox);
     card.recalculate = scheduleCalculate;
-    card.setPlayers = (value) => setValueIfNotFocused(playersInput, value || 1);
+    card.setPlayers = (value) => setValueIfNotFocused(playersInput, normalizePlayers(value, 1));
     if (live && opts.out) {
       opts.out.optimizerPlayersInput = playersInput;
       opts.out.optimizerRecalculate = scheduleCalculate;

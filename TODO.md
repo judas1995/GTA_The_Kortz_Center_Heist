@@ -25,12 +25,12 @@
 
 ## 工作項目
 
-- [ ] **1. Schema v9：展品資格欄位與 1–4 人基礎資料**
+- [x] **1. Schema v9：展品資格欄位與 1–4 人基礎資料**
   - 依賴：無。
   - 範圍：將 schema 升至 v9；item 增加 `requires_two_players`、`requires_cutter`；更新 preset；既有 59 項新欄位預設不勾選。`RunCreate`、`RunUpdate`、optimizer query 與所有 UI 玩家數入口一律只接受整數 1–4。preset 新 item 任一缺 key 時，該 key 視為 `false`；重新套用到既有 item 時，只有 preset 明確帶 key 才覆寫，缺 key 必須保留本機既有值。
   - 驗收：升級／新建／載入舊資料皆可用；preset 保留兩欄與相容行為；所有入口接受 1、2、3、4 並拒絕 0、5、8；既有資料不被意外改寫；本項 migration、model、API 與 UI 驗證測試通過。
   - Commit：`feat(schema): add v9 item eligibility flags and 1-4 player support`（功能 commit 必須包含本項測試）。
-  - 實際模型紀錄：Plan = pending；Execute = pending；Review = pending；仲裁／finding 往復 = pending。
+  - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 3 次 finding 修正往復，第四輪 Review 通過。
 
 - [ ] **2. 限時精確最佳化器與近似 fallback**
   - 依賴：1。

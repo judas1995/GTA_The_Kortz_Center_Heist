@@ -304,6 +304,8 @@ def load_preset(
             location_ids=location_ids,
             bag_pct=item.get("bag_pct", 0.0),
             type_=item.get("type", "secondary"),
+            requires_two_players=item.get("requires_two_players", False),
+            requires_cutter=item.get("requires_cutter", False),
         )
 
     return preset
@@ -385,6 +387,11 @@ def reapply_preset(
                 "bag_pct": item.get("bag_pct", 0.0),
                 "type": item.get("type", "secondary"),
             }
+            # 資格旗標的每個 key 都獨立處理：重新套用時，preset 沒明確提到
+            # 的欄位要保留使用者在本機主檔做的修正，不能以預設 false 覆寫。
+            for flag in ("requires_two_players", "requires_cutter"):
+                if flag in item:
+                    update_fields[flag] = item[flag]
             # M4：preset 沒帶 locations/location 這個 key 時 location_ids 是
             # None——不傳這個 key 給 update_item，維持既有輪換池成員不變
             # （db.update_item 用 sentinel 分辨「沒帶」跟「帶了空清單」，見
@@ -412,6 +419,8 @@ def reapply_preset(
                 location_ids=location_ids or [],
                 bag_pct=item.get("bag_pct", 0.0),
                 type_=item.get("type", "secondary"),
+                requires_two_players=item.get("requires_two_players", False),
+                requires_cutter=item.get("requires_cutter", False),
             )
             items_created += 1
 

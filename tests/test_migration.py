@@ -508,3 +508,126 @@ def test_fresh_db_v7_schema_has_review_reason_column(tmp_path):
         assert "review_reason" in cols
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# v9：展品組隊／切割器資格主檔欄位
+# ---------------------------------------------------------------------------
+
+def _make_v8_db(path) -> None:
+    """建立一份 v8 DB：所有舊 migration 都已完成，只有 v9 兩個 item 欄位不存在。"""
+    _make_v6_db(path)
+    conn = sqlite3.connect(str(path))
+    conn.execute("ALTER TABLE sightings ADD COLUMN review_reason TEXT NULL")
+    conn.execute("ALTER TABLE runs ADD COLUMN primary_bonus_4x INTEGER NOT NULL DEFAULT 0")
+    conn.execute("ALTER TABLE runs ADD COLUMN cutter_mode TEXT NULL")
+    conn.execute("ALTER TABLE runs ADD COLUMN cutter_cost INTEGER NOT NULL DEFAULT 0")
+    conn.execute("ALTER TABLE runs ADD COLUMN postal_van_enabled INTEGER NOT NULL DEFAULT 0")
+    conn.execute("ALTER TABLE runs ADD COLUMN postal_van_price INTEGER NOT NULL DEFAULT 120000")
+    conn.execute(
+        "ALTER TABLE runs ADD COLUMN postal_van_price_confirmed INTEGER NOT NULL DEFAULT 0"
+    )
+    conn.execute("PRAGMA user_version = 8")
+    conn.commit()
+    conn.close()
+
+
+def test_v8_to_v9_adds_item_eligibility_flags_as_false_json_booleans(tmp_path):
+    db_path = tmp_path / "v8_to_v9.db"
+    _make_v8_db(db_path)
+
+    conn = db.get_connection(db_path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        columns = {
+            row["name"]: row for row in conn.execute("PRAGMA table_info(items)").fetchall()
+        }
+        for name in ("requires_two_players", "requires_cutter"):
+            assert columns[name]["notnull"] == 1
+            assert str(columns[name]["dflt_value"]) == "0"
+
+        item = db.get_item_by_name(conn, "女公爵")
+        assert item is not None
+        assert item["requires_two_players"] is False
+        assert item["requires_cutter"] is False
+        assert "location_id" not in item
+
+        # 每個公開 item 讀取路徑都要移除 legacy location_id 並回傳 JSON bool。
+        location_id = item["location_ids"][0]
+        item_views = [
+            db.list_items(conn)[0],
+            db.get_item(conn, item["id"]),
+            db.get_item_by_name(conn, "女公爵"),
+            db.list_items_by_type(conn, "secondary")[0],
+            db.list_items_for_location(conn, location_id)[0],
+        ]
+        for view in item_views:
+            assert view is not None
+            assert view["requires_two_players"] is False
+            assert view["requires_cutter"] is False
+            assert "location_id" not in view
+
+        updated = db.update_item(conn, item["id"], requires_two_players=True)
+        assert updated["requires_two_players"] is True
+        assert updated["requires_cutter"] is False
+    finally:
+        conn.close()
+
+    # 已升級的 DB 重開不可把使用者後續調整過的旗標重設成 false。
+    reopened = db.get_connection(db_path)
+    try:
+        item = db.get_item_by_name(reopened, "女公爵")
+        assert item["requires_two_players"] is True
+        assert item["requires_cutter"] is False
+    finally:
+        reopened.close()
+
+
+def test_fresh_v9_db_creates_item_flags_defaulting_false(tmp_path):
+    conn = db.get_connection(tmp_path / "fresh_v9.db")
+    try:
+        item = db.create_item(conn, name="新展品")
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert item["requires_two_players"] is False
+        assert item["requires_cutter"] is False
+    finally:
+        conn.close()
+
+
+def test_v9_migration_tolerates_one_existing_flag_and_preserves_true_on_rerun(tmp_path):
+    db_path = tmp_path / "partial_v9.db"
+    _make_v8_db(db_path)
+    raw = sqlite3.connect(str(db_path))
+    raw.execute(
+        "ALTER TABLE items ADD COLUMN requires_two_players INTEGER NOT NULL DEFAULT 0"
+    )
+    raw.execute("UPDATE items SET requires_two_players = 1 WHERE name = '女公爵'")
+    raw.commit()
+    raw.close()
+
+    conn = db.get_connection(db_path)
+    try:
+        item = db.get_item_by_name(conn, "女公爵")
+        assert item["requires_two_players"] is True
+        assert item["requires_cutter"] is False
+        columns = [
+            row["name"] for row in conn.execute("PRAGMA table_info(items)").fetchall()
+        ]
+        assert columns.count("requires_two_players") == 1
+        assert columns.count("requires_cutter") == 1
+
+        # 模擬 migration 因版本標記遺失而意外重跑：兩欄都已存在時仍不得
+        # duplicate-column，也不能把既有 true 重設成預設值。
+        conn.execute("PRAGMA user_version = 8")
+        conn.commit()
+    finally:
+        conn.close()
+
+    reopened = db.get_connection(db_path)
+    try:
+        assert reopened.execute("PRAGMA user_version").fetchone()[0] == 9
+        item = db.get_item_by_name(reopened, "女公爵")
+        assert item["requires_two_players"] is True
+        assert item["requires_cutter"] is False
+    finally:
+        reopened.close()

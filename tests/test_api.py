@@ -1432,3 +1432,345 @@ def test_ocr_status_reflects_saved_engine_setting(tmp_path):
         resp = client.get("/api/ocr/status")
         assert resp.status_code == 200
         assert resp.json()["engine"] == "windows"
+
+
+# ---------------------------------------------------------------------------
+# v9：展品資格旗標與 1–4 人 API／前端契約
+# ---------------------------------------------------------------------------
+
+def test_item_eligibility_flags_are_dynamic_json_booleans_and_not_exported(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        created = client.post(
+            "/api/items",
+            json={
+                "name": "需雙人展品",
+                "bag_pct": 20,
+                "requires_two_players": True,
+                "requires_cutter": False,
+            },
+        )
+        assert created.status_code == 201
+        item = created.json()
+        assert item["requires_two_players"] is True
+        assert item["requires_cutter"] is False
+        assert "location_id" not in item
+
+        listed = client.get("/api/items").json()
+        assert listed == [item]
+
+        # Partial PUT 只改有帶的旗標，另一欄維持原值。
+        updated = client.put(
+            f"/api/items/{item['id']}", json={"requires_cutter": True}
+        )
+        assert updated.status_code == 200
+        assert updated.json()["requires_two_players"] is True
+        assert updated.json()["requires_cutter"] is True
+
+        run = client.post("/api/runs", json={"players": 2}).json()
+        matched = client.post(
+            "/api/sightings",
+            json={"run_id": run["id"], "item_id": item["id"], "price": 100},
+        ).json()
+        unmatched = client.post(
+            "/api/sightings",
+            json={"run_id": run["id"], "raw_text": "未知展品", "price": 50},
+        ).json()
+        assert matched["item_requires_two_players"] is True
+        assert matched["item_requires_cutter"] is True
+        assert unmatched["item_requires_two_players"] is None
+        assert unmatched["item_requires_cutter"] is None
+
+        stats = client.get("/api/stats/items").json()
+        assert stats[0]["requires_two_players"] is True
+        assert stats[0]["requires_cutter"] is True
+
+        # 主檔變更後，既有 sighting 的 view 跟著改，證明兩個欄位不是快照。
+        client.put(f"/api/items/{item['id']}", json={"requires_two_players": False})
+        detail = client.get(f"/api/runs/{run['id']}").json()
+        detail_matched = next(s for s in detail["sightings"] if s["uid"] == matched["uid"])
+        assert detail_matched["item_requires_two_players"] is False
+        assert detail_matched["item_requires_cutter"] is True
+
+        exported = client.get("/api/export").json()
+        exported_sighting = exported["runs"][0]["sightings"][0]
+        assert "item_requires_two_players" not in exported_sighting
+        assert "item_requires_cutter" not in exported_sighting
+        assert exported["schema_version"] == 5
+
+
+def test_run_and_optimizer_player_inputs_accept_only_one_through_four(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        # 建立入口接受 1–4；為了繼續測下一個值，每次都結束前一場。
+        for players in range(1, 5):
+            created = client.post("/api/runs", json={"players": players})
+            assert created.status_code == 201
+            run = created.json()
+            assert run["players"] == players
+            assert client.post(f"/api/runs/{run['id']}/end").status_code == 200
+
+        run = client.post("/api/runs", json={"players": 1}).json()
+        for players in range(1, 5):
+            updated = client.put(f"/api/runs/{run['id']}", json={"players": players})
+            assert updated.status_code == 200
+            assert updated.json()["players"] == players
+
+            optimized = client.get(f"/api/optimizer/{run['id']}", params={"players": players})
+            assert optimized.status_code == 200
+            assert optimized.json()["players"] == players
+
+        for invalid in (0, 5, 8):
+            assert client.post("/api/runs", json={"players": invalid}).status_code == 422
+            assert client.put(f"/api/runs/{run['id']}", json={"players": invalid}).status_code == 422
+            assert client.get(
+                f"/api/optimizer/{run['id']}", params={"players": invalid}
+            ).status_code == 422
+
+
+def test_run_player_body_types_are_strict_and_query_behavior_is_explicit(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        # Body 是 JSON 型別化資料：bool、字串、float、null 都不是 strict int。
+        for value in (True, "2", 2.0, None):
+            assert client.post("/api/runs", json={"players": value}).status_code == 422
+
+        # 欄位可省略（RunCreate 使用預設 1；RunUpdate 維持原值）。
+        run = client.post("/api/runs", json={}).json()
+        assert run["players"] == 1
+        assert client.put(f"/api/runs/{run['id']}", json={"note": "ok"}).status_code == 200
+
+        for value in (True, "2", 2.0, None):
+            assert client.put(
+                f"/api/runs/{run['id']}", json={"players": value}
+            ).status_code == 422
+
+        # HTTP query 僅接受 wire format "1"/"2"/"3"/"4"；不得把小數
+        # 字串或其他類型文字悄悄轉成整數。省略時沿用 run.players。
+        omitted = client.get(f"/api/optimizer/{run['id']}")
+        assert omitted.status_code == 200
+        assert omitted.json()["players"] == run["players"]
+
+        for value in ("1", "2", "3", "4"):
+            response = client.get(
+                f"/api/optimizer/{run['id']}", params={"players": value}
+            )
+            assert response.status_code == 200
+            assert response.json()["players"] == int(value)
+
+        for value in ("0", "5", "8", "2.0", "4.00", "true", "null", ""):
+            assert client.get(
+                f"/api/optimizer/{run['id']}", params={"players": value}
+            ).status_code == 422
+
+
+def test_item_update_eligibility_flags_may_be_omitted_but_not_null(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        item = client.post(
+            "/api/items",
+            json={
+                "name": "旗標驗證",
+                "requires_two_players": True,
+                "requires_cutter": True,
+            },
+        ).json()
+
+        omitted = client.put(f"/api/items/{item['id']}", json={"bag_pct": 25})
+        assert omitted.status_code == 200
+        assert omitted.json()["requires_two_players"] is True
+        assert omitted.json()["requires_cutter"] is True
+
+        for flag in ("requires_two_players", "requires_cutter"):
+            response = client.put(f"/api/items/{item['id']}", json={flag: None})
+            assert response.status_code == 422
+        unchanged = client.get("/api/items").json()[0]
+        assert unchanged["requires_two_players"] is True
+        assert unchanged["requires_cutter"] is True
+
+
+def test_old_export_players_five_and_eight_round_trip_without_item_flags(tmp_path):
+    client = make_client(tmp_path)
+    payload = {
+        "schema_version": 5,
+        "runs": [
+            {
+                "id": players,
+                "uid": f"legacy-players-{players}",
+                "started_at": f"2026-07-{players:02d}T10:00:00",
+                "ended_at": f"2026-07-{players:02d}T11:00:00",
+                "players": players,
+                "sightings": [],
+            }
+            for players in (5, 8)
+        ],
+    }
+    with client:
+        imported = client.post("/api/import", json=payload)
+        assert imported.status_code == 200
+
+        exported = client.get("/api/export").json()
+        by_uid = {run["uid"]: run for run in exported["runs"]}
+        assert by_uid["legacy-players-5"]["players"] == 5
+        assert by_uid["legacy-players-8"]["players"] == 8
+        for run in by_uid.values():
+            assert "requires_two_players" not in run
+            assert "requires_cutter" not in run
+
+
+def test_runs_js_normalizes_dom_before_sending_player_values():
+    import subprocess
+    import textwrap
+    from pathlib import Path
+
+    runs_js = Path(__file__).resolve().parents[1] / "app" / "static" / "js" / "runs.js"
+    script = textwrap.dedent(
+        r"""
+        const assert = require("assert");
+        const fs = require("fs");
+        const vm = require("vm");
+
+        class Element {
+          constructor(tag, attrs, children) {
+            this.tag = tag;
+            this.children = [];
+            this.listeners = {};
+            this.style = {};
+            this.className = "";
+            this.innerHTML = "";
+            this.textContent = "";
+            this.classList = {
+              add: (...names) => {
+                const current = new Set(this.className.split(/\s+/).filter(Boolean));
+                names.forEach((name) => current.add(name));
+                this.className = [...current].join(" ");
+              },
+              remove: (...names) => {
+                const removed = new Set(names);
+                this.className = this.className.split(/\s+/).filter((name) => !removed.has(name)).join(" ");
+              },
+            };
+            for (const [key, value] of Object.entries(attrs || {})) {
+              if (key === "class") this.className = value;
+              else this[key] = value;
+            }
+            for (const child of children || []) this.appendChild(child);
+          }
+          appendChild(child) { this.children.push(child); return child; }
+          addEventListener(type, listener) {
+            (this.listeners[type] ||= []).push(listener);
+          }
+          async dispatch(type) {
+            for (const listener of this.listeners[type] || []) {
+              await listener({ target: this });
+            }
+          }
+          setAttribute(name, value) { this[name] = String(value); }
+          removeAttribute(name) { delete this[name]; }
+        }
+
+        function el(tag, attrs, children) { return new Element(tag, attrs, children); }
+        function walk(root) {
+          const out = [root];
+          for (const child of root.children || []) {
+            if (child && typeof child === "object") out.push(...walk(child));
+          }
+          return out;
+        }
+        function playersInput(root) {
+          return walk(root).find((node) =>
+            node.tag === "input" && node.type === "number" && node.min === "1" && node.max === "4"
+          );
+        }
+        function run(players = 3) {
+          return {
+            id: 1, players, note: "", primary_name: "", primary_price: 0,
+            primary_bonus_4x: false, primary_effective_price: 0,
+            primary_price_comparison: null, cutter_mode: "purchased", cutter_cost: 0,
+            postal_van_enabled: false, postal_van_price: 0,
+            postal_van_price_confirmed: false, postal_van_price_comparison: null,
+          };
+        }
+
+        const context = {
+          console,
+          document: { activeElement: null, getElementById: () => null },
+          setTimeout: () => 0,
+          clearTimeout: () => {},
+          App: {
+            ui: {
+              el,
+              debounce: (fn) => (...args) => fn(...args),
+              fmtMoney: String,
+              fmtNum: String,
+              toast: () => {},
+              confirmDialog: () => true,
+            },
+            state: { activeRun: null, on: () => {}, emit: () => {} },
+            api: {},
+          },
+        };
+        context.window = context;
+        vm.createContext(context);
+        vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), context);
+
+        const cases = [
+          ["0", 1, "change"],
+          ["5", 4, "change"],
+          ["8", 4, "change"],
+          ["2.9", 2, "change"],
+          ["", 3, "blur"],
+        ];
+
+        (async () => {
+          for (const [raw, expected, eventType] of cases) {
+            let sent = null;
+            const initial = run(3);
+            const card = context.App.runs.renderRunFieldsCard(initial, {
+              save: async (fields) => {
+                sent = fields.players;
+                return { ...initial, ...fields };
+              },
+            });
+            const input = playersInput(card);
+            assert(input, "run players input missing");
+            assert.strictEqual(input.step, "1");
+            input.value = raw;
+            await input.dispatch(eventType);
+            assert.strictEqual(input.value, String(expected));
+            assert.strictEqual(sent, expected);
+          }
+
+          for (const [raw, expected, eventType] of cases) {
+            let sent = null;
+            context.App.api.optimize = async (_runId, players) => {
+              sent = players;
+              return {
+                secondary_value: 0, primary_value: 0, cutter_cost: 0, net_value: 0,
+                per_player_value: 0, has_estimates: false, cutter_pending: false,
+                note: "", selected: [], skipped: [], requested_unfit: [],
+                excluded_cutter_items: [], capacity_used_per_bag: Array(players).fill(0),
+              };
+            };
+            const card = context.App.runs.renderOptimizerWidget(1, 3);
+            const input = playersInput(card);
+            assert(input, "optimizer players input missing");
+            assert.strictEqual(input.step, "1");
+            input.value = raw;
+            await input.dispatch(eventType);
+            assert.strictEqual(input.value, String(expected));
+            assert.strictEqual(sent, expected);
+          }
+        })().catch((error) => {
+          console.error(error);
+          process.exitCode = 1;
+        });
+        """
+    )
+    completed = subprocess.run(
+        ["node", "-e", script, str(runs_js)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
