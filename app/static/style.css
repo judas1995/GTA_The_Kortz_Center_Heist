@@ -293,10 +293,15 @@ table tbody tr:hover { background: var(--panel-alt); }
 .sidebar-head h2 { margin: 0; font-size: 15px; }
 .sidebar-body { padding: 14px 16px; overflow-y: auto; flex: 1; }
 
-.item-row { display: flex; align-items: center; gap: 6px; padding: 6px 0; border-bottom: 1px dashed var(--border); }
+.item-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px dashed var(--border); }
 .item-row input[type=text] { flex: 1; min-width: 0; }
 .item-row input[type=number] { width: 70px; }
 .item-row select { width: 90px; }
+.item-requirements { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.item-requirements-compact { gap: 4px; }
+.item-requirement { display: inline-flex; align-items: center; gap: 4px; color: var(--text-dim); font-size: 12px; white-space: nowrap; cursor: pointer; }
+.item-requirement input { accent-color: var(--accent); }
+.item-requirement:has(input:disabled) { cursor: wait; opacity: .6; }
 
 /* 增補（共用輪換池）：展品所屬點位改成可複選——側欄用逐項打勾的清單
    （比多選 <select> 在窄側欄裡好操作），統計頁展品總表用緊湊的

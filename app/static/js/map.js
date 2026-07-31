@@ -9,6 +9,9 @@
 
   let editMode = false;
   let dragState = null; // {locId, moved, startX, startY}
+  // 同一個展品可出現在多個共用輪換池列；以 id 登記旗標控制項，PUT 成功後
+  // 可同步所有可見列，而不用重繪整個側欄。
+  const itemFlagEditors = new Map();
 
   function init() {
     document.querySelectorAll(".floor-btn").forEach((btn) => {
@@ -35,7 +38,13 @@
     document.getElementById("sidebar-overlay").addEventListener("click", closeSidebar);
 
     state.on("locations", renderMarkers);
-    state.on("items", renderMarkers);
+    state.on("items", () => {
+      renderMarkers();
+      syncItemFlagEditors();
+    });
+    state.on("itemPending", ({ itemId, pending }) => {
+      setItemFlagEditorsPending(itemId, pending);
+    });
     state.on("activeRun", renderMarkers);
 
     setFloor("B1F");
@@ -265,9 +274,123 @@
       .map((cb) => parseInt(cb.dataset.locId, 10));
   }
 
+  function registerItemFlagEditor(itemId, controller) {
+    const editors = itemFlagEditors.get(itemId) || new Set();
+    editors.add(controller);
+    itemFlagEditors.set(itemId, editors);
+    controller.setPending(state.itemIsPending(itemId));
+    return () => {
+      editors.delete(controller);
+      // 側欄重建會先 clear registry，再為同 id 建立一個全新的 Set。舊列的
+      // 非同步操作稍後 settle 時只能清自己的舊 Set，不可誤刪新側欄的 registry。
+      if (!editors.size && itemFlagEditors.get(itemId) === editors) itemFlagEditors.delete(itemId);
+    };
+  }
+
+  function syncItemFlagEditors() {
+    itemFlagEditors.forEach((editors, itemId) => {
+      const item = state.itemById(itemId);
+      editors.forEach((controller) => controller.sync(item));
+    });
+  }
+
+  function setItemFlagEditorsPending(itemId, pending) {
+    const editors = itemFlagEditors.get(itemId);
+    if (!editors) return;
+    const item = state.itemById(itemId);
+    editors.forEach((controller) => {
+      controller.setPending(pending);
+      if (!pending && item) controller.sync(item);
+    });
+  }
+
+  function clearItemFlagEditors() {
+    itemFlagEditors.clear();
+  }
+
+  function itemRequirementInputs(initial) {
+    const twoPlayers = ui.el("input", { type: "checkbox", "aria-label": "雙人才能搶" });
+    const cutter = ui.el("input", { type: "checkbox", "aria-label": "需要切割器" });
+    twoPlayers.checked = !!(initial && initial.requires_two_players);
+    cutter.checked = !!(initial && initial.requires_cutter);
+    return {
+      twoPlayers,
+      cutter,
+      el: ui.el("div", { class: "item-requirements", role: "group", "aria-label": "展品資格" }, [
+        ui.el("label", { class: "item-requirement" }, [twoPlayers, "雙人才能搶"]),
+        ui.el("label", { class: "item-requirement" }, [cutter, "需要切割器"]),
+      ]),
+    };
+  }
+
+  // 兩個資格旗標是同一個原子欄位組：任一 checkbox 變動都送出兩個值，避免
+  // 部分 PUT、同列連點或舊 catalog 快照讓兩欄落在不同版本。
+  function itemRequirementEditor(item, onMissing) {
+    const inputs = itemRequirementInputs(item);
+    let saving = false;
+
+    function setFlags(source) {
+      inputs.twoPlayers.checked = !!source.requires_two_players;
+      inputs.cutter.checked = !!source.requires_cutter;
+    }
+    function setPending(value) {
+      inputs.twoPlayers.disabled = value;
+      inputs.cutter.disabled = value;
+    }
+    async function save() {
+      if (saving || state.itemIsPending(item.id)) {
+        setFlags(item);
+        return;
+      }
+      const previous = {
+        requires_two_players: !!item.requires_two_players,
+        requires_cutter: !!item.requires_cutter,
+      };
+      const fields = {
+        requires_two_players: !!inputs.twoPlayers.checked,
+        requires_cutter: !!inputs.cutter.checked,
+      };
+      if (fields.requires_two_players === previous.requires_two_players
+        && fields.requires_cutter === previous.requires_cutter) {
+        setFlags(previous);
+        return;
+      }
+      saving = true;
+      state.setItemPending(item.id, true);
+      try {
+        const updated = await App.api.updateItem(item.id, fields);
+        // upsertItem 會以同一個 object 寫回 state.items 並通知其他共用池列；
+        // 自己因 pending 暫不吃 catalog，同步以此 server response 為準。
+        const current = state.upsertItem(updated);
+        setFlags(current);
+      } catch (e) {
+        // 兩欄一起還原，不能留下「一個是新值、一個是舊值」的半成功畫面。
+        setFlags(previous);
+        ui.toast("更新展品資格失敗：" + e.message, "error");
+      } finally {
+        saving = false;
+        state.setItemPending(item.id, false);
+      }
+    }
+    inputs.twoPlayers.addEventListener("change", save);
+    inputs.cutter.addEventListener("change", save);
+    return {
+      el: inputs.el,
+      sync(source) {
+        if (!source) {
+          if (onMissing) onMissing();
+          return;
+        }
+        if (!state.itemIsPending(item.id)) setFlags(source);
+      },
+      setPending,
+    };
+  }
+
   function itemRow(item, opts) {
     opts = opts || {};
     let row; // 下面組好後賦值，事件處理常式透過閉包引用（使用者互動時一定已賦值）
+    let unregisterRequirementEditor = () => {};
 
     const nameInput = ui.el("input", { type: "text", value: item.name });
     const bagInput = ui.el("input", { type: "number", step: "0.1", value: item.bag_pct });
@@ -309,6 +432,7 @@
             if (opts.currentLocationId != null && !ids.includes(opts.currentLocationId)) {
               // 這個展品已經從「目前這個側欄所屬的點位」的輪換池移除了，
               // 這一列不再屬於這份清單，就地移除（不影響其他列）。
+              unregisterRequirementEditor();
               row.remove();
               const locName = (state.locationById(opts.currentLocationId) || {}).name || "";
               ui.toast(`「${item.name}」已從「${locName}」的輪換池移除`, "success");
@@ -324,20 +448,25 @@
       children.push(locList);
     }
 
+    const requirements = itemRequirementEditor(item, () => {
+      // 同一展品可能因共用輪換池同時出現在多列。catalog/local delete 的
+      // items event 會讓每個 controller 收到 null；各列自行解註冊並移除，
+      // 不可只刪除使用者點擊的那一列。
+      unregisterRequirementEditor();
+      if (row) row.remove();
+    });
+    children.push(requirements.el);
+
     children.push(ui.el("button", {
       class: "btn-icon", title: "刪除展品",
       onclick: async () => {
         if (!ui.confirmDialog(`確定刪除展品「${item.name}」？`)) return;
         try {
           await App.api.deleteItem(item.id);
-          const idx = state.items.findIndex((it) => it.id === item.id);
-          if (idx >= 0) state.items.splice(idx, 1);
-          // M-5：原本只 splice 本地 state.items、不 emit——stats.js 的
-          // refreshItems() 做的是同一件事但會 emit("items")，兩邊行為不一致，
-          // 造成別的分頁（例如場次頁展品下拉）還停在舊清單。這裡補上 emit，
-          // state.js 的 "items" 監聽者會順便把 state.activeRun.sightings 裡
-          // 引用到這個已刪展品的欄位同步成「未比對」（見 state.js）。
-          state.emit("items", state.items);
+          // removeItem 同時推進 item epoch，讓刪除前已飛出的 catalog GET
+          // 不可能在稍後回來時把這筆展品復活。
+          state.removeItem(item.id);
+          unregisterRequirementEditor();
           row.remove();
           ui.toast("已刪除展品：" + item.name, "success");
         } catch (e) {
@@ -346,40 +475,64 @@
       },
     }, ["🗑"]));
     row = ui.el("div", { class: "item-row" }, children);
+    unregisterRequirementEditor = registerItemFlagEditor(item.id, requirements);
     return row;
   }
 
   function addItemForm(opts) {
     const nameInput = ui.el("input", { type: "text", placeholder: "新展品名稱" });
     const bagInput = ui.el("input", { type: "number", step: "0.1", value: "0", placeholder: "占比%" });
+    const requirements = itemRequirementInputs();
+    let submitting = false;
     const children = [nameInput];
     if (opts.showBagPct !== false) children.push(bagInput);
-    children.push(ui.el("button", {
+    children.push(requirements.el);
+    const addBtn = ui.el("button", {
       class: "btn btn-primary",
       onclick: async () => {
+        if (submitting) return;
         const name = nameInput.value.trim();
         if (!name) { ui.toast("請輸入展品名稱", "error"); return; }
+        const draft = {
+          name,
+          // 增補（共用輪換池）：建立時先給這個側欄所屬的單一點位（若有），
+          // 之後可以在這一列自己的複選清單裡再加入其他共用點位。
+          location_ids: opts.locationId !== undefined && opts.locationId !== null ? [opts.locationId] : [],
+          bag_pct: opts.showBagPct !== false ? (parseFloat(bagInput.value) || 0) : 0,
+          type: opts.type || "secondary",
+          requires_two_players: !!requirements.twoPlayers.checked,
+          requires_cutter: !!requirements.cutter.checked,
+        };
+        submitting = true;
+        nameInput.disabled = true;
+        bagInput.disabled = true;
+        requirements.twoPlayers.disabled = true;
+        requirements.cutter.disabled = true;
+        addBtn.disabled = true;
         try {
-          const created = await App.api.createItem({
-            name,
-            // 增補（共用輪換池）：建立時先給這個側欄所屬的單一點位（若有），
-            // 之後可以在這一列自己的複選清單裡再加入其他共用點位。
-            location_ids: opts.locationId !== undefined && opts.locationId !== null ? [opts.locationId] : [],
-            bag_pct: opts.showBagPct !== false ? (parseFloat(bagInput.value) || 0) : 0,
-            type: opts.type || "secondary",
-          });
+          const created = await App.api.createItem(draft);
           // 就地插入：直接把新展品塞進 state.items 與這個列表容器，不整包重抓。
-          state.items.push(created);
-          if (opts.onAdded) opts.onAdded(created);
+          const current = state.upsertItem(created);
+          if (opts.onAdded) opts.onAdded(current);
           nameInput.value = "";
           bagInput.value = "0";
+          requirements.twoPlayers.checked = false;
+          requirements.cutter.checked = false;
           ui.toast("已新增展品：" + name, "success");
         } catch (e) {
           if (e.status === 409) ui.toast(`名稱「${name}」已經被使用`, "error");
           else ui.toast("新增失敗：" + e.message, "error");
+        } finally {
+          submitting = false;
+          nameInput.disabled = false;
+          bagInput.disabled = false;
+          requirements.twoPlayers.disabled = false;
+          requirements.cutter.disabled = false;
+          addBtn.disabled = false;
         }
       },
-    }, ["新增"]));
+    }, ["新增"]);
+    children.push(addBtn);
     return ui.el("div", { class: "item-row" }, children);
   }
 
@@ -393,6 +546,7 @@
   function renderLocationSidebarBody(locationId) {
     const loc = state.locationById(locationId);
     const body = document.getElementById("sidebar-body");
+    clearItemFlagEditors();
     body.innerHTML = "";
     if (!loc) { closeSidebar(); return; }
 
@@ -531,6 +685,7 @@
 
   function renderVaultSidebarBody() {
     const body = document.getElementById("sidebar-body");
+    clearItemFlagEditors();
     body.innerHTML = "";
 
     body.appendChild(ui.el("div", { class: "section-title" }, ["金庫點位"]));

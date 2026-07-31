@@ -11,6 +11,8 @@
   let itemRowRefs = {}; // item_id -> { tr, row }
   let itemsTbodyEl = null;
   let itemsSectionEl = null; // 目前掛在畫面上的展品總表 card，供編輯模式切換整段替換
+  let catalogRevision = 0;
+  let activateGeneration = 0;
 
   let expandedRunId = null;
   let expandedRunDetail = null;
@@ -27,9 +29,13 @@
     // 資料的 "activeRun" 事件送出（見 state.js ws:sighting handler），此時
     // state.activeRun.sightings 已經是最新的，可以直接拿來 reconcile。
     state.on("sightingLive", handleLiveSightingForExpandedRun);
+    state.on("items", handleItemsCatalog);
+    state.on("itemPending", handleItemPending);
   }
 
   async function activate() {
+    const generation = ++activateGeneration;
+    const revisionAtStart = catalogRevision;
     const container = document.getElementById("stats-content");
     container.innerHTML = "載入中…";
     try {
@@ -38,6 +44,7 @@
         App.api.statsLocations(),
         App.api.listRuns(),
       ]);
+      if (generation !== activateGeneration) return;
       cachedItemStats = itemStats;
       itemsEditMode = false;
       expandedRunId = null;
@@ -53,7 +60,11 @@
       container.appendChild(renderLocationCards(locStats));
       container.appendChild(ui.el("h2", { class: "section-title" }, ["場次歷史"]));
       container.appendChild(renderRunsTable(runs));
+      // 載入 API 的等待期間可能已收到較新的 item master event。API 快照仍
+      // 提供統計數字，但 master 欄位／新增刪除必須再以最新 state.items 校正。
+      if (catalogRevision !== revisionAtStart) reconcileItemsCatalog(state.items);
     } catch (e) {
+      if (generation !== activateGeneration) return;
       container.innerHTML = "";
       container.appendChild(ui.el("div", { class: "text-bad" }, ["載入統計失敗：" + e.message]));
     }
@@ -69,6 +80,8 @@
     // location_names（複數陣列），排序時用逗號合併字串比較。
     { key: "location_names", label: "點位" },
     { key: "bag_pct", label: "占比%" },
+    { key: "requires_two_players", label: "雙人才能搶" },
+    { key: "requires_cutter", label: "需要切割器" },
     { key: "sighting_count", label: "出現次數" },
     { key: "requested_count", label: "指定次數" },
     { key: "price_min", label: "最低" },
@@ -144,6 +157,125 @@
     });
   }
 
+  function itemRequirementInputs(initial) {
+    const twoPlayers = ui.el("input", { type: "checkbox", "aria-label": "雙人才能搶" });
+    const cutter = ui.el("input", { type: "checkbox", "aria-label": "需要切割器" });
+    twoPlayers.checked = !!(initial && initial.requires_two_players);
+    cutter.checked = !!(initial && initial.requires_cutter);
+    const twoPlayersLabel = ui.el("label", { class: "item-requirement" }, [twoPlayers, "雙人才能搶"]);
+    const cutterLabel = ui.el("label", { class: "item-requirement" }, [cutter, "需要切割器"]);
+    return {
+      twoPlayers,
+      cutter,
+      twoPlayersLabel,
+      cutterLabel,
+      el: ui.el("div", { class: "item-requirements item-requirements-compact", role: "group", "aria-label": "展品資格" }, [
+        twoPlayersLabel,
+        cutterLabel,
+      ]),
+    };
+  }
+
+  function locationNamesFor(locationIds) {
+    return (locationIds || []).map((id) => (state.locationById(id) || {}).name).filter(Boolean);
+  }
+
+  function recalculateCp(row) {
+    const bagPct = row.bag_pct;
+    row.cp_value = (row.price_avg !== null && bagPct) ? row.price_avg / bagPct : null;
+    row.cp_min = (row.price_min !== null && bagPct) ? row.price_min / bagPct : null;
+    row.cp_max = (row.price_max !== null && bagPct) ? row.price_max / bagPct : null;
+  }
+
+  function applyItemMasterToRow(row, item, includeFlags) {
+    Object.assign(row, {
+      name: item.name,
+      location_ids: item.location_ids || [],
+      location_names: locationNamesFor(item.location_ids),
+      bag_pct: item.bag_pct,
+      type: item.type,
+    });
+    if (includeFlags !== false) {
+      row.requires_two_players = !!item.requires_two_players;
+      row.requires_cutter = !!item.requires_cutter;
+    }
+    recalculateCp(row);
+  }
+
+  function zeroStatsRow(item) {
+    const row = {
+      item_id: item.id,
+      sighting_count: 0,
+      requested_count: 0,
+      price_min: null,
+      price_avg: null,
+      price_max: null,
+      cp_value: null,
+      cp_min: null,
+      cp_max: null,
+    };
+    applyItemMasterToRow(row, item, true);
+    return row;
+  }
+
+  function handleItemsCatalog(items) {
+    catalogRevision += 1;
+    reconcileItemsCatalog(items);
+  }
+
+  function restoreReadOnlyItemSort() {
+    if (itemsEditMode || !itemsTbodyEl) return;
+    // appendChild(existingNode) 只搬動節點，不重建；依目前表頭 sort 規則恢復
+    // 正確次序，同時保留 row identity（以及任何仍在列內的焦點）。
+    sortedItemStats().forEach((row) => {
+      const ref = itemRowRefs[row.item_id];
+      if (ref) itemsTbodyEl.appendChild(ref.tr);
+    });
+  }
+
+  function reconcileItemsCatalog(items) {
+    if (!itemsTbodyEl) return;
+    const byId = new Map((items || []).map((item) => [item.id, item]));
+    cachedItemStats.slice().forEach((row) => {
+      const item = byId.get(row.item_id);
+      if (!item || item.type !== "secondary") {
+        removeItemRow(row.item_id);
+        return;
+      }
+      const pending = state.itemIsPending(row.item_id);
+      applyItemMasterToRow(row, item, !pending);
+      const ref = itemRowRefs[row.item_id];
+      if (ref && ref.controller) ref.controller.sync(row, { syncFlags: !pending });
+    });
+
+    const knownIds = new Set(cachedItemStats.map((row) => row.item_id));
+    (items || []).forEach((item) => {
+      if (item.type !== "secondary" || knownIds.has(item.id)) return;
+      const row = zeroStatsRow(item);
+      cachedItemStats.push(row);
+      knownIds.add(item.id);
+      itemsTbodyEl.appendChild(itemStatRow(row));
+    });
+    restoreReadOnlyItemSort();
+  }
+
+  function handleItemPending({ itemId, pending }) {
+    const ref = itemRowRefs[itemId];
+    if (ref && ref.controller && ref.controller.setPending) {
+      ref.controller.setPending(pending);
+    }
+    if (pending) return;
+    const item = state.itemById(itemId);
+    const row = cachedItemStats.find((candidate) => candidate.item_id === itemId);
+    if (!item || !row || item.type !== "secondary") return;
+    applyItemMasterToRow(row, item, true);
+    const currentRef = itemRowRefs[itemId];
+    if (currentRef && currentRef.controller) currentRef.controller.sync(row, { syncFlags: true });
+    // pending 期間 catalog reconcile 刻意保留舊旗標，因此那次排序也是依舊值；
+    // 解鎖套入 PUT server truth 後必須再恢復目前 read-only 的旗標排序。
+    restoreReadOnlyItemSort();
+  }
+
   function renderItemsSection() {
     const wrap = ui.el("div", { class: "card" });
     const toolbar = ui.el("div", { class: "sightings-toolbar" }, [
@@ -196,35 +328,62 @@
 
   function itemStatRow(row) {
     const tr = itemsEditMode ? itemStatRowEditable(row) : itemStatRowReadOnly(row);
-    itemRowRefs[row.item_id] = { tr, row };
+    const controller = tr._itemController || null;
+    if (controller && controller.setPending) controller.setPending(state.itemIsPending(row.item_id));
+    itemRowRefs[row.item_id] = { tr, row, controller };
     return tr;
   }
 
   function itemStatRowReadOnly(row) {
-    return ui.el("tr", { "data-item-id": String(row.item_id) }, [
-      ui.el("td", {}, [row.name]),
-      ui.el("td", {}, [(row.location_names || []).length ? row.location_names.join("、") : "-"]),
-      ui.el("td", {}, [ui.fmtNum(row.bag_pct, 1)]),
+    const nameCell = ui.el("td", {}, [row.name]);
+    const locationCell = ui.el("td", {}, [(row.location_names || []).length ? row.location_names.join("、") : "-"]);
+    const bagCell = ui.el("td", {}, [ui.fmtNum(row.bag_pct, 1)]);
+    const twoPlayersCell = ui.el("td", {}, [row.requires_two_players ? "是" : "否"]);
+    const cutterCell = ui.el("td", {}, [row.requires_cutter ? "是" : "否"]);
+    const cpCell = ui.el("td", {}, [cpCellContent(row)]);
+    const tr = ui.el("tr", { "data-item-id": String(row.item_id) }, [
+      nameCell,
+      locationCell,
+      bagCell,
+      twoPlayersCell,
+      cutterCell,
       ui.el("td", {}, [String(row.sighting_count)]),
       ui.el("td", {}, [String(row.requested_count)]),
       ui.el("td", {}, [row.price_min !== null ? "$" + ui.fmtMoney(row.price_min) : "-"]),
       ui.el("td", {}, [row.price_avg !== null ? "$" + ui.fmtMoney(Math.round(row.price_avg)) : "-"]),
       ui.el("td", {}, [row.price_max !== null ? "$" + ui.fmtMoney(row.price_max) : "-"]),
-      ui.el("td", {}, [cpCellContent(row)]),
+      cpCell,
     ]);
+    tr._itemController = {
+      sync(source, options) {
+        options = options || {};
+        nameCell.textContent = source.name;
+        locationCell.textContent = (source.location_names || []).length ? source.location_names.join("、") : "-";
+        bagCell.textContent = ui.fmtNum(source.bag_pct, 1);
+        if (options.syncFlags !== false) {
+          twoPlayersCell.textContent = source.requires_two_players ? "是" : "否";
+          cutterCell.textContent = source.requires_cutter ? "是" : "否";
+        }
+        cpCell.innerHTML = "";
+        cpCell.appendChild(cpCellContent(source));
+      },
+    };
+    return tr;
   }
 
   function itemStatRowEditable(row) {
     const nameInput = ui.el("input", { type: "text", value: row.name });
     const locationSelect = locationMultiSelectFor(row.location_ids);
     const bagInput = ui.el("input", { type: "number", step: "0.1", min: "0", max: "100", value: row.bag_pct });
+    const requirements = itemRequirementInputs(row);
     const typeSelect = ui.el("select", {}, itemTypeOptions("secondary"));
 
     async function saveField(fields, revert) {
       try {
         const updated = await App.api.updateItem(row.item_id, fields);
-        await state.refreshItems(); // 保持全域 state.items 同步（場次頁展品下拉、地圖都靠它）
-        applyItemUpdate(row, updated);
+        // 直接採用這次 PUT 的 server truth；不要再補一個 GET，避免 catalog
+        // burst 的舊回應覆蓋剛完成的修改。
+        applyItemUpdate(row, state.upsertItem(updated));
       } catch (e) {
         if (e.status === 409) {
           ui.toast(`名稱「${fields.name}」已經被使用`, "error");
@@ -269,6 +428,59 @@
       saveField({ type: typeSelect.value }, () => { typeSelect.value = "secondary"; });
     });
 
+    let requirementsSaving = false;
+    function setRequirementFlags(source) {
+      requirements.twoPlayers.checked = !!source.requires_two_players;
+      requirements.cutter.checked = !!source.requires_cutter;
+    }
+    function setRequirementsPending(value) {
+      requirements.twoPlayers.disabled = value;
+      requirements.cutter.disabled = value;
+    }
+    async function saveRequirements() {
+      if (requirementsSaving || state.itemIsPending(row.item_id)) {
+        setRequirementFlags(state.itemById(row.item_id) || row);
+        return;
+      }
+      const previous = {
+        requires_two_players: !!row.requires_two_players,
+        requires_cutter: !!row.requires_cutter,
+      };
+      const fields = {
+        requires_two_players: !!requirements.twoPlayers.checked,
+        requires_cutter: !!requirements.cutter.checked,
+      };
+      if (fields.requires_two_players === previous.requires_two_players
+        && fields.requires_cutter === previous.requires_cutter) {
+        setRequirementFlags(previous);
+        return;
+      }
+      const focusedRequirement = document.activeElement === requirements.twoPlayers
+        || document.activeElement === requirements.cutter ? document.activeElement : null;
+      requirementsSaving = true;
+      state.setItemPending(row.item_id, true);
+      try {
+        const updated = await App.api.updateItem(row.item_id, fields);
+        const current = state.upsertItem(updated);
+        // 旗標成功只更新既有列與既有 checkbox；不可 replace <tr>，否則鍵盤
+        // 焦點與正在操作的 DOM node 會在 PUT 回來時消失。
+        applyItemMasterToRow(row, current, true);
+        const ref = itemRowRefs[row.item_id];
+        if (ref && ref.controller) ref.controller.sync(row, { syncFlags: true });
+        ui.toast("已更新：" + current.name, "success");
+      } catch (e) {
+        // 失敗時兩欄一起回到原子 PUT 前的 server truth。
+        setRequirementFlags(previous);
+        ui.toast("更新展品資格失敗：" + e.message, "error");
+      } finally {
+        requirementsSaving = false;
+        state.setItemPending(row.item_id, false);
+        if (focusedRequirement && focusedRequirement.isConnected) focusedRequirement.focus();
+      }
+    }
+    requirements.twoPlayers.addEventListener("change", saveRequirements);
+    requirements.cutter.addEventListener("change", saveRequirements);
+
     const deleteBtn = ui.el("button", {
       class: "btn-icon", title: "刪除展品",
       onclick: async () => {
@@ -279,7 +491,7 @@
         deleteBtn.disabled = true; // M-4：統計頁刪除鈕同樣加 in-flight 鎖，避免連點觸發第二次刪除
         try {
           await App.api.deleteItem(row.item_id);
-          await state.refreshItems();
+          state.removeItem(row.item_id);
           removeItemRow(row.item_id);
           ui.toast("已刪除展品：" + row.name, "success");
         } catch (e) {
@@ -289,18 +501,39 @@
       },
     }, ["🗑"]);
 
-    return ui.el("tr", { "data-item-id": String(row.item_id) }, [
+    const cpCell = ui.el("td", {}, [cpCellContent(row)]);
+    const tr = ui.el("tr", { "data-item-id": String(row.item_id) }, [
       ui.el("td", {}, [nameInput]),
       ui.el("td", {}, [locationSelect]),
       ui.el("td", {}, [bagInput]),
+      ui.el("td", {}, [requirements.twoPlayersLabel]),
+      ui.el("td", {}, [requirements.cutterLabel]),
       ui.el("td", {}, [String(row.sighting_count)]),
       ui.el("td", {}, [String(row.requested_count)]),
       ui.el("td", {}, [row.price_min !== null ? "$" + ui.fmtMoney(row.price_min) : "-"]),
       ui.el("td", {}, [row.price_avg !== null ? "$" + ui.fmtMoney(Math.round(row.price_avg)) : "-"]),
       ui.el("td", {}, [row.price_max !== null ? "$" + ui.fmtMoney(row.price_max) : "-"]),
-      ui.el("td", {}, [cpCellContent(row)]),
+      cpCell,
       ui.el("td", {}, [typeSelect, deleteBtn]),
     ]);
+    tr._itemController = {
+      sync(source, options) {
+        options = options || {};
+        if (document.activeElement !== nameInput) nameInput.value = source.name;
+        if (document.activeElement !== bagInput) bagInput.value = source.bag_pct;
+        const locationInputs = Array.from(locationSelect.querySelectorAll("input[type=checkbox]"));
+        if (!locationInputs.includes(document.activeElement)) {
+          locationInputs.forEach((cb) => {
+            cb.checked = (source.location_ids || []).includes(parseInt(cb.dataset.locId, 10));
+          });
+        }
+        if (options.syncFlags !== false) setRequirementFlags(source);
+        cpCell.innerHTML = "";
+        cpCell.appendChild(cpCellContent(source));
+      },
+      setPending: setRequirementsPending,
+    };
+    return tr;
   }
 
   // 增補 #4：編輯成功後只換掉這一列（統計數字欄——出現次數/價格 min·avg·max/
@@ -312,20 +545,11 @@
       ui.toast(`「${updated.name}」已改為主要目標，從展品總表移除`, "success");
       return;
     }
-    Object.assign(row, {
-      name: updated.name,
-      location_ids: updated.location_ids || [],
-      location_names: (updated.location_ids || []).map((id) => (state.locationById(id) || {}).name).filter(Boolean),
-      bag_pct: updated.bag_pct,
-    });
+    applyItemMasterToRow(row, updated, true);
     // bag_pct 可能剛被改掉——CP 系列（min/avg/max）是「價格 ÷ bag_pct」，跟
     // 這次編輯直接相關，必須用新的 bag_pct 重算；出現次數/價格 min·avg·max
     // 本身維持原值不重抓（跟 stats_items() 後端算法保持一致：bag_pct 無效
     // 時一律 None）。
-    const bagPct = row.bag_pct;
-    row.cp_value = (row.price_avg !== null && bagPct) ? row.price_avg / bagPct : null;
-    row.cp_min = (row.price_min !== null && bagPct) ? row.price_min / bagPct : null;
-    row.cp_max = (row.price_max !== null && bagPct) ? row.price_max / bagPct : null;
     const ref = itemRowRefs[row.item_id];
     if (ref) {
       const newTr = itemStatRow(row);
@@ -344,50 +568,48 @@
     const nameInput = ui.el("input", { type: "text", placeholder: "展品名稱" });
     const locationSelect = locationMultiSelectFor([]);
     const bagInput = ui.el("input", { type: "number", step: "0.1", min: "0", max: "100", placeholder: "占比%", value: "0" });
+    const requirements = itemRequirementInputs();
     const typeSelect = ui.el("select", {}, itemTypeOptions("secondary"));
+    let submitting = false;
     const addBtn = ui.el("button", {
       class: "btn btn-primary",
       onclick: async () => {
+        if (submitting) return;
         const name = nameInput.value.trim();
         if (!name) { ui.toast("請輸入展品名稱", "error"); return; }
+        const locationInputs = Array.from(locationSelect.querySelectorAll("input[type=checkbox]"));
+        const draft = {
+          name,
+          location_ids: readLocationMultiSelect(locationSelect),
+          bag_pct: parseFloat(bagInput.value) || 0,
+          type: typeSelect.value,
+          requires_two_players: !!requirements.twoPlayers.checked,
+          requires_cutter: !!requirements.cutter.checked,
+        };
+        submitting = true;
+        [nameInput, bagInput, typeSelect, requirements.twoPlayers, requirements.cutter, addBtn]
+          .concat(locationInputs).forEach((control) => { control.disabled = true; });
         try {
-          const locationIds = readLocationMultiSelect(locationSelect);
-          const created = await App.api.createItem({
-            name,
-            location_ids: locationIds,
-            bag_pct: parseFloat(bagInput.value) || 0,
-            type: typeSelect.value,
-          });
-          await state.refreshItems();
-          if (created.type === "secondary" && itemsTbodyEl) {
-            const newRow = {
-              item_id: created.id,
-              name: created.name,
-              location_ids: created.location_ids || [],
-              location_names: (created.location_ids || []).map((id) => (state.locationById(id) || {}).name).filter(Boolean),
-              bag_pct: created.bag_pct,
-              sighting_count: 0,
-              requested_count: 0,
-              price_min: null,
-              price_avg: null,
-              price_max: null,
-              cp_value: null,
-              cp_min: null,
-              cp_max: null,
-            };
-            cachedItemStats.push(newRow);
-            itemsTbodyEl.appendChild(itemStatRow(newRow));
-          }
+          const created = await App.api.createItem(draft);
+          state.upsertItem(created);
           nameInput.value = "";
           bagInput.value = "0";
+          locationInputs.forEach((cb) => { cb.checked = false; });
+          typeSelect.value = "secondary";
+          requirements.twoPlayers.checked = false;
+          requirements.cutter.checked = false;
           ui.toast("已新增展品：" + created.name, "success");
         } catch (e) {
           if (e.status === 409) ui.toast(`名稱「${name}」已經被使用`, "error");
           else ui.toast("新增失敗：" + e.message, "error");
+        } finally {
+          submitting = false;
+          [nameInput, bagInput, typeSelect, requirements.twoPlayers, requirements.cutter, addBtn]
+            .concat(locationInputs).forEach((control) => { control.disabled = false; });
         }
       },
     }, ["新增展品"]);
-    return ui.el("div", { class: "item-row" }, [nameInput, locationSelect, bagInput, typeSelect, addBtn]);
+    return ui.el("div", { class: "item-row" }, [nameInput, locationSelect, bagInput, requirements.el, typeSelect, addBtn]);
   }
 
   // =========================================================================

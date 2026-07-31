@@ -3,6 +3,14 @@
   "use strict";
 
   const listeners = {};
+  // 同一時間可能有多個 catalog refresh 在飛（初始載入、WS catalog、手動
+  // CRUD 後的同步）。保留最新一次請求，且本地剛確認的 item 不可被較早的
+  // GET 回應蓋回去。
+  let itemsRefreshPromise = null;
+  let itemsRefreshDirty = false;
+  let itemsEpoch = 0;
+  const pendingItemEdits = new Map();
+  const pendingCatalogDirtyIds = new Set();
 
   function on(event, fn) {
     (listeners[event] = listeners[event] || []).push(fn);
@@ -15,6 +23,42 @@
     (listeners[event] || []).forEach((fn) => {
       try { fn(payload); } catch (e) { console.error("[state] listener error", event, e); }
     });
+  }
+
+  function hasPendingItemEdit(itemId) {
+    return (pendingItemEdits.get(itemId) || 0) > 0;
+  }
+
+  function reconcileItemsInPlace(nextItems, respectPending) {
+    const currentById = new Map(state.items.map((item) => [item.id, item]));
+    const nextIds = new Set();
+    const reconciled = (nextItems || []).map((incoming) => {
+      nextIds.add(incoming.id);
+      const current = currentById.get(incoming.id);
+      // 編輯旗標的 PUT 尚未完成時，catalog 可能拿到 PUT 前的舊快照；保留
+      // 現有物件與值，等 PUT 成功的 server truth 再寫入。
+      if (respectPending && current && hasPendingItemEdit(incoming.id)) {
+        pendingCatalogDirtyIds.add(incoming.id);
+        return current;
+      }
+      if (!current) return incoming;
+      Object.keys(current).forEach((key) => {
+        if (!Object.prototype.hasOwnProperty.call(incoming, key)) delete current[key];
+      });
+      Object.assign(current, incoming);
+      return current;
+    });
+
+    // refresh 的結果裡找不到某筆 item 時視為刪除；但 pending item 先保留，
+    // 避免舊 GET 在 PUT 尚未回來時把正在編輯的物件移除。
+    state.items.forEach((current) => {
+      if (!nextIds.has(current.id) && respectPending && hasPendingItemEdit(current.id)) {
+        pendingCatalogDirtyIds.add(current.id);
+        reconciled.push(current);
+      }
+    });
+    state.items.splice(0, state.items.length, ...reconciled);
+    return state.items;
   }
 
   const state = {
@@ -41,15 +85,89 @@
       return state.items.find((it) => it.id === id) || null;
     },
 
+    // 供 UI 在已確認的 POST/PUT 回應到達時使用。相同 id 一律 Object.assign
+    // 到既有物件，讓地圖裡同一展品的多列與其他持有 item 參照的 UI 不會斷線。
+    upsertItem(incoming) {
+      const current = state.itemById(incoming.id);
+      const item = current ? Object.assign(current, incoming) : incoming;
+      if (!current) state.items.push(item);
+      itemsEpoch += 1;
+      emit("items", state.items);
+      return item;
+    },
+    removeItem(itemId) {
+      const index = state.items.findIndex((item) => item.id === itemId);
+      if (index < 0) return null;
+      const removed = state.items.splice(index, 1)[0];
+      itemsEpoch += 1;
+      emit("items", state.items);
+      return removed;
+    },
+    itemIsPending(itemId) {
+      return hasPendingItemEdit(itemId);
+    },
+    // 小型 UI lock：只影響 catalog reconcile，不改 API payload。
+    setItemPending(itemId, pending) {
+      const count = pendingItemEdits.get(itemId) || 0;
+      const wasPending = count > 0;
+      if (pending) pendingItemEdits.set(itemId, count + 1);
+      else if (count <= 1) pendingItemEdits.delete(itemId);
+      else pendingItemEdits.set(itemId, count - 1);
+      const isPending = hasPendingItemEdit(itemId);
+      if (wasPending !== isPending) emit("itemPending", { itemId, pending: isPending });
+      if (wasPending && !isPending && pendingCatalogDirtyIds.delete(itemId)) {
+        state.refreshItems().catch((e) => {
+          console.error("[state] pending 展品解鎖後重新整理失敗", e);
+        });
+      }
+    },
+
     async refreshLocations() {
       state.locations = await App.api.listLocations();
       emit("locations", state.locations);
       return state.locations;
     },
     async refreshItems() {
-      state.items = await App.api.listItems();
-      emit("items", state.items);
-      return state.items;
+      // catalog burst 共用一條 single-flight；新要求只把 dirty 打開，現有工作
+      // 完成後再補抓一次。若 GET 飛行期間有 POST/PUT upsert（epoch 改變），
+      // 該回應可能同時含其他 item 的新資料，不能單純丟棄後永遠不補抓，因此
+      // 也在同一個迴圈立即 rerun。全程最多一個 listItems request 在飛。
+      if (itemsRefreshPromise) {
+        itemsRefreshDirty = true;
+        return itemsRefreshPromise;
+      }
+      let resolveOwner;
+      let rejectOwner;
+      const owner = new Promise((resolve, reject) => {
+        resolveOwner = resolve;
+        rejectOwner = reject;
+      });
+      itemsRefreshPromise = owner;
+      (async () => {
+        try {
+          do {
+            itemsRefreshDirty = false;
+            const epochAtStart = itemsEpoch;
+            const incoming = await App.api.listItems();
+            if (epochAtStart !== itemsEpoch) {
+              itemsRefreshDirty = true;
+              continue;
+            }
+            reconcileItemsInPlace(incoming, true);
+            itemsEpoch += 1;
+            emit("items", state.items);
+          } while (itemsRefreshDirty);
+          // 必須在 owner promise settle 前清除。items listener 排入的 microtask
+          // 可能剛好在本輪最後一次 emit 後解鎖 pending item；它應該能建立新
+          // refresh，而不是黏到已完成迴圈、即將 fulfilled 的舊 promise 上。
+          if (itemsRefreshPromise === owner) itemsRefreshPromise = null;
+          resolveOwner(state.items);
+        } catch (e) {
+          if (itemsRefreshPromise === owner) itemsRefreshPromise = null;
+          rejectOwner(e);
+        }
+      })();
+      return owner;
     },
     async refreshActiveRun() {
       const stub = await App.api.getActiveRun();
@@ -96,21 +214,34 @@
     if (!state.activeRun || !state.activeRun.sightings) return;
     let changed = false;
     state.activeRun.sightings.forEach((s) => {
-      if (s.item_id === null || s.item_id === undefined) return;
+      if (s.item_id === null || s.item_id === undefined) {
+        if (s.item_requires_two_players !== null || s.item_requires_cutter !== null) {
+          s.item_requires_two_players = null;
+          s.item_requires_cutter = null;
+          changed = true;
+        }
+        return;
+      }
       const item = state.itemById(s.item_id);
       if (!item) {
         s.item_id = null;
         s.item_name = null;
         s.item_bag_pct = null;
+        s.item_requires_two_players = null;
+        s.item_requires_cutter = null;
         s.candidate_location_ids = [];
         changed = true;
       } else if (
         item.name !== s.item_name
         || item.bag_pct !== s.item_bag_pct
+        || !!item.requires_two_players !== s.item_requires_two_players
+        || !!item.requires_cutter !== s.item_requires_cutter
         || JSON.stringify((item.location_ids || []).slice().sort()) !== JSON.stringify((s.candidate_location_ids || []).slice().sort())
       ) {
         s.item_name = item.name;
         s.item_bag_pct = item.bag_pct;
+        s.item_requires_two_players = !!item.requires_two_players;
+        s.item_requires_cutter = !!item.requires_cutter;
         s.candidate_location_ids = (item.location_ids || []).slice();
         changed = true;
       }

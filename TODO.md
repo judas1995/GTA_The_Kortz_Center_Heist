@@ -46,12 +46,12 @@
   - Commit：`feat(plans): calculate eligible 1-4 player plans and recommendations`（功能 commit 必須包含本項測試）。
   - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型；首次 Execute agent 空轉且零檔案變更，重啟同模型替代 agent 後完成）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 2 次 finding 修正往復，第三輪 Review 通過。
 
-- [ ] **4. 地圖展品與統計展品總表的雙人／切割器 UI**
+- [x] **4. 地圖展品與統計展品總表的雙人／切割器 UI**
   - 依賴：1、3。
   - 範圍：在地圖展品編輯，以及統計展品總表的新增／編輯 UI 加入「雙人才能搶」與「需要切割器」欄位；預設不勾選；preset 相容／覆寫規則完全歸項目 1；不將欄位做成每筆偵察紀錄快照。
   - 驗收：兩個既有 UI 入口均可新增、編輯、儲存及重開後正確保留兩欄；舊展品保持未勾選；UI 不在 sighting／歷史紀錄建立不必要快照；本項 UI 測試通過。
   - Commit：`feat(ui): expose item player and cutter eligibility flags`（功能 commit 必須包含本項測試）。
-  - 實際模型紀錄：Plan = pending；Execute = pending；Review = pending；仲裁／finding 往復 = pending。
+  - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 4 次 finding 修正往復，第五輪 Review 通過。
 
 - [ ] **5. 進行中／歷史偵察的全欄位三段式排序**
   - 依賴：1。
