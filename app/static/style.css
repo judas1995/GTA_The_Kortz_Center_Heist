@@ -126,6 +126,9 @@ input[type=text], input[type=number], input[type=search], select, textarea {
 }
 input[type=text]:focus, input[type=number]:focus, select:focus, textarea:focus { border-color: var(--accent); }
 label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-dim); }
+/* 這是設定頁與其他工具列共用的 inline field，不屬於已移除的舊方案元件。 */
+.field-inline { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-dim); }
+.field-inline input { width: 70px; }
 
 table { border-collapse: collapse; width: 100%; }
 table th, table td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: left; }
@@ -170,11 +173,6 @@ table tbody tr:hover { background: var(--panel-alt); }
    刪除鈕仍可點擊，配合 JS 端的 in-flight 鎖是雙重防線，避免任何殘留的
    互動路徑（例如鍵盤操作觸發 click）造成 double-delete。 */
 .row-fade-out { transition: opacity .2s ease, transform .2s ease; opacity: 0; transform: scaleY(0.85); pointer-events: none; }
-
-/* 增補（第二輪 #3）：背包建議 what-if 人數選擇器（場次頁 + 統計頁場次歷史共用）。 */
-.optimizer-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
-.field-inline { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-dim); }
-.field-inline input { width: 70px; }
 
 /* ---------------- map ---------------- */
 
@@ -368,34 +366,44 @@ table tbody tr:hover { background: var(--panel-alt); }
 
 .sightings-toolbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
 
-.optimizer-bags { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 10px; }
-.economics-summary {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(150px, 1fr));
-  gap: 8px;
-  margin-top: 10px;
-}
-.economics-summary > div {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 9px 10px;
-  background: var(--panel-alt);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  color: var(--text-dim);
-  font-size: 11px;
-}
-.economics-summary strong { color: var(--text); font-size: 16px; }
-.economics-summary .economics-net,
-.economics-summary .economics-per-player { border-color: var(--gold); }
-.economics-summary .economics-per-player strong { font-size: 20px; }
 .bag-card { background: var(--panel-alt); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; min-width: 220px; flex: 1; }
 .bag-card h4 { margin: 0 0 6px; font-size: 13px; color: var(--text-dim); }
 .bag-card ul { margin: 0; padding-left: 18px; }
 .capacity-bar { height: 6px; border-radius: 3px; background: var(--bg); overflow: hidden; margin-top: 6px; }
 .capacity-bar > div { height: 100%; background: var(--accent); }
 .warn-box { background: rgba(224, 85, 97, .12); border: 1px solid var(--bad); color: var(--bad); padding: 8px 12px; border-radius: 6px; margin-top: 10px; font-size: 12px; }
+
+/* 1–4 人方案比較：固定四列、明細可展開；表格比全域 table 更明確地標示為
+   純資訊，不繼承偵察紀錄表表頭的排序游標。 */
+.plan-comparison-widget { overflow: hidden; }
+.plan-comparison-toolbar { display: flex; align-items: center; gap: 10px; min-height: 34px; }
+.plan-comparison-status { font-size: 12px; min-height: 18px; }
+.plan-comparison-result { margin-top: 8px; }
+.plan-comparison-table th { cursor: default; }
+.plan-comparison-table th:hover { color: var(--text-dim); }
+.plan-comparison-table td { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.plan-comparison-row > td:first-child { min-width: 208px; }
+.plan-player-cell { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.plan-badges { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.plan-expand-toggle { padding: 4px 8px; font-size: 12px; }
+.plan-expand-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.plan-comparison-detail > td { white-space: normal; background: var(--bg-alt); }
+.plan-detail-body { display: flex; flex-direction: column; gap: 10px; }
+.plan-solve-note { margin: 0; }
+.plan-bag-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
+.plan-bag-grid .bag-card { min-width: 0; }
+.plan-bag-grid .bag-card li { overflow-wrap: anywhere; }
+.plan-capacity { font-size: 11px; margin-top: 2px; }
+.plan-detail-list { font-size: 12px; }
+.plan-detail-list h4 { margin: 0 0 4px; color: var(--text-dim); font-size: 12px; }
+.plan-detail-list ul { margin: 0; padding-left: 18px; }
+.plan-excluded-list { color: var(--warn); }
+.plan-set-warning, .plan-no-recommendation { margin-bottom: 8px; }
+.plan-comparison-error { margin-top: 0; }
+
+@media (max-width: 1400px) {
+  .plan-comparison-table { min-width: 940px; }
+}
 
 /* ---------------- 截圖佐證 ---------------- */
 

@@ -16,13 +16,22 @@
 
   let expandedRunId = null;
   let expandedRunDetail = null;
-  let expandedOptimizerRecalculate = null;
+  let expandedPlanComparisonWidget = null;
   let expandRequest = null;
   let expandRequestToken = 0;
   let runRowRefs = {}; // run_id -> { tr, countCell, totalCell }
   // 統計歷史的明細表與進行中場次各有獨立排序記憶；activate()/收合/換場
   // 都不重設，讓使用者回來後仍看到同一個排序選擇。
   const historySightingSort = { key: null, direction: 0 };
+
+  function scheduleExpandedPlanRecalculate() {
+    if (expandedPlanComparisonWidget) expandedPlanComparisonWidget.recalculate();
+  }
+
+  function destroyExpandedPlanComparisonWidget() {
+    if (expandedPlanComparisonWidget) expandedPlanComparisonWidget.destroy();
+    expandedPlanComparisonWidget = null;
+  }
 
   function init() {
     // L-7：統計頁本身雖然沒有即時性要求（切換到此分頁時由 main.js 呼叫
@@ -45,9 +54,9 @@
     // 任何先前展開的 detail GET 都不能在新一輪 activate 後插回舊 DOM。
     // 先使它失效並清空 row refs，後續回應還會再檢查 generation + node identity。
     invalidateExpandRequest();
+    destroyExpandedPlanComparisonWidget();
     expandedRunId = null;
     expandedRunDetail = null;
-    expandedOptimizerRecalculate = null;
     runRowRefs = {};
     container.innerHTML = "載入中…";
     try {
@@ -232,6 +241,7 @@
     // item master 即時事實。runs.js 會以不變的 view 套入最新旗標，這裡只
     // 需重跑同一張表的 reconcile，就能保留 row/focus 並依現有排序重排。
     reconcileExpandedSightingTable();
+    scheduleExpandedPlanRecalculate();
   }
 
   function restoreReadOnlyItemSort() {
@@ -678,6 +688,7 @@
     expandedRunDetail.sightings = state.activeRun.sightings;
     reconcileExpandedSightingTable();
     updateRunRowCells(expandedRunId, expandedRunDetail);
+    scheduleExpandedPlanRecalculate();
   }
 
   function reconcileExpandedSightingTable() {
@@ -709,7 +720,7 @@
           expandedRunDetail.sightings = (expandedRunDetail.sightings || []).filter((x) => x.uid !== deleted.uid);
         }
         updateRunRowCells(run.id, expandedRunDetail);
-        if (expandedOptimizerRecalculate) expandedOptimizerRecalculate();
+        scheduleExpandedPlanRecalculate();
         reconcileExpandedSightingTable();
         if (state.activeRun && state.activeRun.id === run.id) activeOpts.onRowDeleted(deleted);
       },
@@ -720,7 +731,7 @@
           if (idx >= 0) list[idx] = updated;
         }
         updateRunRowCells(run.id, expandedRunDetail);
-        if (expandedOptimizerRecalculate) expandedOptimizerRecalculate();
+        scheduleExpandedPlanRecalculate();
         reconcileExpandedSightingTable();
         if (state.activeRun && state.activeRun.id === run.id) activeOpts.onRowUpdated(updated);
       },
@@ -801,9 +812,9 @@
     const detailTr = document.querySelector(`tr.run-detail-row[data-run-id="${runId}"]`);
     if (detailTr) detailTr.remove();
     if (expandedRunId === runId) {
+      destroyExpandedPlanComparisonWidget();
       expandedRunId = null;
       expandedRunDetail = null;
-      expandedOptimizerRecalculate = null;
     }
   }
 
@@ -831,9 +842,9 @@
       const detailTr = document.querySelector(`tr.run-detail-row[data-run-id="${expandedRunId}"]`);
       if (detailTr) detailTr.remove();
     }
+    destroyExpandedPlanComparisonWidget();
     expandedRunId = null;
     expandedRunDetail = null;
-    expandedOptimizerRecalculate = null;
   }
 
   async function toggleExpand(run) {
@@ -891,14 +902,13 @@
 
   function buildRunDetailRow(run, detail) {
     const table = App.runs.buildSightingsTable(detail.sightings, makeRunDetailSightingOpts(run));
-    const optimizerWidget = App.runs.renderOptimizerWidget(run.id, detail.players || run.players || 1);
-    expandedOptimizerRecalculate = optimizerWidget.recalculate;
+    const planComparisonWidget = App.runs.renderPlanComparisonWidget(run.id);
+    expandedPlanComparisonWidget = planComparisonWidget;
     const fieldsCard = App.runs.renderRunFieldsCard(detail, {
       onUpdated: (updated) => {
         expandedRunDetail = updated;
         updateRunRowCells(run.id, updated);
-        if (optimizerWidget.setPlayers) optimizerWidget.setPlayers(updated.players);
-        if (expandedOptimizerRecalculate) expandedOptimizerRecalculate();
+        scheduleExpandedPlanRecalculate();
         if (state.activeRun && state.activeRun.id === run.id) {
           state.activeRun = updated;
           state.emit("activeRun", state.activeRun);
@@ -909,8 +919,8 @@
       ui.el("h2", { class: "section-title" }, ["場次收益資料（可事後修正）"]),
       fieldsCard,
       ui.el("div", { class: "table-wrap run-detail-sightings-table" }, [table]),
-      ui.el("h2", { class: "section-title" }, ["背包建議（可切換人數重新計算，不影響本場次記錄的人數）"]),
-      optimizerWidget,
+      ui.el("h2", { class: "section-title" }, ["1–4 人方案比較與背包拿法"]),
+      planComparisonWidget,
     ]);
     return ui.el("tr", { class: "run-detail-row", "data-run-id": String(run.id) }, [
       ui.el("td", { colspan: "8" }, [body]),

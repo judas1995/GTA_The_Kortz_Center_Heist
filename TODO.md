@@ -60,12 +60,12 @@
   - Commit：`feat(sightings): add tri-state sorting to all data columns`（功能 commit 必須包含本項測試）。
   - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 1 次 finding 修正往復，第二輪 Review 通過。
 
-- [ ] **6. 四方案比較表與可展開背包明細**
+- [x] **6. 四方案比較表與可展開背包明細**
   - 依賴：3、4。
   - 範圍：以 1–4 人比較表呈現四套方案；每列明列「次要總價」、「次要每人分紅」、「團隊總收益」、「整體每人分紅」、「切割器房主成本」、「房主實收」與可展開的背包拿法；不得再顯示「淨收益」。預設展開實際人數與推薦人數的聯集（相同只展開一次）；全為 $0、沒有推薦時只展開實際人數。移除背包建議中的重複人數輸入框，保留自動重算與手動重算。
   - 驗收：比較表同時呈現四方案且欄名、數值對應 API；不出現「淨收益」；預設展開 actual + recommended 聯集與全 $0 例外均正確；展開內容可讀且反映資格／近似狀態；不再出現重複人數輸入；本項 UI 測試通過。
   - Commit：`feat(ui): compare four crew plans with expandable bag details`（功能 commit 必須包含本項測試）。
-  - 實際模型紀錄：Plan = pending；Execute = pending；Review = pending；仲裁／finding 往復 = pending。
+  - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 2 次 finding 修正往復，第三輪 Review 通過。
 
 - [ ] **7. 文件、規格與完整自動化測試**
   - 依賴：1、2、3、4、5、6。

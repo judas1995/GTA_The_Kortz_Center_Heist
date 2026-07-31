@@ -38,11 +38,17 @@
   function init() {
     state.on("activeRun", render);
     state.on("sightingLive", handleSightingLive);
+    // 展品資格是方案 API 讀取的即時主檔事實；主檔變更後不必重建整頁，
+    // 只合併成一次四方案重算即可。
+    state.on("items", () => {
+      if (refs && refs.planComparisonWidget) refs.planComparisonWidget.recalculate();
+    });
   }
 
   function render() {
     const container = document.getElementById("run-content");
     if (!state.activeRun) {
+      if (refs && refs.planComparisonWidget) refs.planComparisonWidget.destroy();
       renderedRunId = null;
       refs = null;
       container.innerHTML = "";
@@ -50,6 +56,7 @@
       return;
     }
     if (state.activeRun.id !== renderedRunId) {
+      if (refs && refs.planComparisonWidget) refs.planComparisonWidget.destroy();
       container.innerHTML = "";
       refs = {};
       container.appendChild(renderActiveRun(state.activeRun, refs));
@@ -384,12 +391,11 @@
     wrap.appendChild(ui.el("h2", { class: "section-title" }, ["偵察紀錄"]));
     wrap.appendChild(renderSightingsCard(run, out));
 
-    // 背包建議
-    wrap.appendChild(ui.el("h2", { class: "section-title" }, ["背包建議"]));
-    // H-3：live=true 表示這是「進行中場次」自己的 widget——人數輸入框要
-    // 隨 run.players 的最新值同步（見 updateActiveRun），且計算時的 fallback
-    // 一律讀當下的 state.activeRun.players（getter，而不是這裡的閉包快照）。
-    wrap.appendChild(renderOptimizerWidget(run.id, normalizePlayers(run.players, 1), { live: true, out }));
+    // 四種人數一次比較；場次欄位中的「人數 N」仍是唯一實際人數輸入。
+    wrap.appendChild(ui.el("h2", { class: "section-title" }, ["1–4 人方案比較與背包拿法"]));
+    const planComparisonWidget = renderPlanComparisonWidget(run.id);
+    out.planComparisonWidget = planComparisonWidget;
+    wrap.appendChild(planComparisonWidget);
 
     return wrap;
   }
@@ -398,13 +404,6 @@
     if (!out) return;
     out.headerStats.textContent = statsText(run);
     if (out.runFieldsUpdate) out.runFieldsUpdate(run);
-    // H-3：背包建議 widget 的人數輸入框不屬於上面那組欄位，是獨立的
-    // what-if 輸入框，但使用者若還沒動過它，應該跟著 run.players 的最新值走
-    // （未聚焦才改，理由同上——避免蓋掉使用者正在打的 what-if 數字）。
-    if (out.optimizerPlayersInput) {
-      setValueIfNotFocused(out.optimizerPlayersInput, normalizePlayers(run.players, 1));
-    }
-
     const count = run.sightings ? run.sightings.length : 0;
     out.sightingsCount.textContent = `共 ${count} 筆`;
 
@@ -415,7 +414,7 @@
     // 手動新增表單送出。表格本身不會再有第二條各自為政的 DOM 更新路徑，
     // 幽靈列/缺列自然消失。
     reconcileSightingsTable(out.tableWrap, run.sightings, makeSightingOpts());
-    if (out.optimizerRecalculate) out.optimizerRecalculate();
+    if (out.planComparisonWidget) out.planComparisonWidget.recalculate();
   }
 
   // ---------------- 偵察紀錄表格（也給統計頁場次明細重用） ----------------
@@ -1202,93 +1201,81 @@
     flashRow(sighting);
   }
 
-  // ---------------- 背包最佳化 ----------------
+  // ---------------- 1–4 人方案比較 ----------------
 
-  // 增補（第二輪 #3，第二輪 review H-3 修正）：抽成共用元件，場次頁（進行中
-  // 場次）跟統計頁的場次歷史展開明細都用同一份 UI——多一個「人數」輸入框，
-  // 預設帶入該場次記錄的人數，但計算時一律用使用者目前選的值（what-if，
-  // 呼叫 GET /api/optimizer/{id}?players=N，不改動 run 本身）。
+  // 進行中場次與歷史場次使用同一個比較元件。
+  // 它固定顯示 1–4 人，不新增第二個人數輸入欄。
+  // 實際人數仍以場次收益資料卡的「人數 N」為準。
+  // 目前改成一次取得四種人數的方案，不會改動場次實際人數。
   //
-  // opts.live=true：這個 widget 屬於「目前進行中場次」（runs.js 呼叫）——
-  //   人數輸入框會隨 run.players 的最新值同步（見 updateActiveRun 呼叫
-  //   setValueIfNotFocused(out.optimizerPlayersInput, ...)），且按下「計算」
-  //   時若輸入框內容解析失敗，一律 fallback 到「當下」的 state.activeRun.players
-  //   （getter，不是 renderActiveRun 當初渲染時的閉包快照——不然人數 N 改
-  //   2→4 之後，widget 仍然會送出舊的 players=2）。
-  // opts.live 未提供（統計頁歷史場次）：人數輸入框固定以該場次記錄的
-  //   defaultPlayers 為準，不會因為別的場次（甚至剛好是目前進行中場次）
-  //   而變動——歷史場次的 what-if 就是要能自由假設跟當初不同的人數。
-  // opts.out：live widget 額外把 playersInput 存進 out.optimizerPlayersInput，
-  //   讓 updateActiveRun() 能同步它。
-  function renderOptimizerWidget(runId, defaultPlayers, opts) {
-    opts = opts || {};
-    const live = !!opts.live;
-    const card = ui.el("div", { class: "card" });
-    const playersInput = ui.el("input", {
-      type: "number", min: "1", max: "4", step: "1",
-      value: normalizePlayers(defaultPlayers, 1), style: "width:70px;",
-    });
-    // L-2：原本固定用 id="optimizer-result"——場次頁的進行中場次 widget 跟
-    // 統計頁展開的歷史場次 widget 可能同時存在於 DOM（分頁只是 display:none
-    // 切換，不是真的移除），兩個一樣的 id 是重複 id。改用 class。
-    const resultBox = ui.el("div", { class: "optimizer-result" });
-    const calculateBtn = ui.el("button", { class: "btn btn-primary" }, ["重新計算"]);
-    let requestSequence = 0;
+  // 每個元件保存自己的展開覆寫與請求序號。
+  // 場次內容或展品主檔異動會合併成一次重算。
+  // 手動展開／收合狀態跨背景重算保留。
+  // 收合歷史列、切換場次或結束進行中場次時會使元件失效。
+  // 主動重算也會取消尚未送出的 debounce timer。
+  // 所有金額都只讀四方案 API 的 canonical 欄位。
+  // active 與 history 不共用 instance，因而不會互相污染展開狀態。
+  // 每個 detail control 都有由 serial 產生的唯一 ID。
+  // 重新 render 後會將展開按鈕焦點還給相同的人數列。
+  // 載入、更新失敗與上次成功結果都在元件內清楚呈現。
+  //
+  // 每個 active/history widget 均持有自己的 serial，避免同時存在的兩張表的
+  // 展開控制與 late response 互相覆寫。
+  let planComparisonSerial = 0;
+  const PLAN_PLAYERS = [1, 2, 3, 4];
 
-    function fallbackPlayers() {
-      return live && state.activeRun
-        ? normalizePlayers(state.activeRun.players, 1)
-        : normalizePlayers(defaultPlayers, 1);
-    }
-
-    async function calculate() {
-      const sequence = ++requestSequence;
-      calculateBtn.disabled = true;
-      resultBox.innerHTML = "計算中…";
-      try {
-        // 任何計算入口（自動 debounce、按鈕、外部 recalculate）都先把輸入框
-        // 正規化成真正要送出的 1–4 整數，杜絕顯示值與 query 值不同步。
-        const players = normalizePlayersInput(playersInput, fallbackPlayers());
-        const result = await App.api.optimize(runId, players);
-        // 多個快速變更可能讓舊請求晚回；只有最後一次結果可以覆蓋畫面。
-        if (sequence === requestSequence) renderOptimizerResult(resultBox, result, players);
-      } catch (e) {
-        if (sequence === requestSequence) {
-          resultBox.innerHTML = "";
-          ui.toast("計算失敗：" + e.message, "error");
-        }
-      } finally {
-        if (sequence === requestSequence) calculateBtn.disabled = false;
-      }
-    }
-    const scheduleCalculate = ui.debounce(calculate, 180);
-    calculateBtn.addEventListener("click", calculate);
-    playersInput.addEventListener("input", scheduleCalculate);
-    const normalizeAndCalculate = () => {
-      normalizePlayersInput(playersInput, fallbackPlayers());
-      return scheduleCalculate();
-    };
-    playersInput.addEventListener("change", normalizeAndCalculate);
-    playersInput.addEventListener("blur", normalizeAndCalculate);
-
-    card.appendChild(ui.el("div", { class: "optimizer-toolbar" }, [
-      ui.el("label", { class: "field-inline" }, ["人數", playersInput]),
-      calculateBtn,
-    ]));
-    card.appendChild(resultBox);
-    card.recalculate = scheduleCalculate;
-    card.setPlayers = (value) => setValueIfNotFocused(playersInput, normalizePlayers(value, 1));
-    if (live && opts.out) {
-      opts.out.optimizerPlayersInput = playersInput;
-      opts.out.optimizerRecalculate = scheduleCalculate;
-    }
-    // 進行中與歷史場次展開後都先自動算一次。
-    setTimeout(calculate, 0);
-    return card;
+  function isPlanPlayers(value) {
+    return Number.isInteger(value) && value >= 1 && value <= 4;
   }
 
-  function planResultValue(result, currentName, legacyName) {
-    return result[currentName] !== undefined ? result[currentName] : result[legacyName];
+  function planMoneyText(value, options) {
+    options = options || {};
+    if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+    const amount = ui.fmtMoney(Math.abs(value));
+    if (options.cutter && value > 0) return `−$${amount}`;
+    return value < 0 ? `−$${amount}` : `$${amount}`;
+  }
+
+  function planPercentText(value) {
+    return typeof value === "number" && Number.isFinite(value) ? `${ui.fmtNum(value, 1)}%` : "—";
+  }
+
+  function warningReasons(warning) {
+    return Array.isArray(warning && warning.reasons)
+      ? warning.reasons.map(eligibilityReasonLabel).join("、")
+      : "";
+  }
+
+  function planItemText(item) {
+    if (!item || typeof item !== "object") return "資料不完整";
+    return `${item.name || "未命名物品"}　${planMoneyText(item.price)}（${planPercentText(item.bag_pct)}）`
+      + (item.estimated ? "［暫估］" : "")
+      + (item.is_requested ? "［買家指定］" : "");
+  }
+
+  function assertPlanPayload(payload, runId) {
+    if (!payload || typeof payload !== "object" || payload.run_id !== runId) {
+      throw new Error("方案資料與目前場次不一致");
+    }
+    if (!Array.isArray(payload.plans)) throw new Error("方案資料缺少四人數方案");
+    const byPlayers = new Map();
+    payload.plans.forEach((plan) => {
+      if (!plan || typeof plan !== "object" || !isPlanPlayers(plan.players) || byPlayers.has(plan.players)) {
+        throw new Error("方案資料的人數欄位不正確");
+      }
+      byPlayers.set(plan.players, plan);
+    });
+    if (byPlayers.size !== PLAN_PLAYERS.length || PLAN_PLAYERS.some((players) => !byPlayers.has(players))) {
+      throw new Error("方案資料必須完整包含 1–4 人");
+    }
+    if (payload.actual_players !== null && payload.actual_players !== undefined && !isPlanPlayers(payload.actual_players)) {
+      throw new Error("方案資料的實際人數不正確");
+    }
+    if (payload.recommended_players !== null && payload.recommended_players !== undefined
+      && !isPlanPlayers(payload.recommended_players)) {
+      throw new Error("方案資料的推薦人數不正確");
+    }
+    return byPlayers;
   }
 
   function eligibilityReasonLabel(reason) {
@@ -1301,13 +1288,14 @@
       unsupported_legacy_actual_players: "歷史場次人數不支援",
       approximate_plan: "包含近似計算方案",
     };
-    return labels[reason] || reason;
+    return labels[reason] || String(reason || "未知原因");
   }
 
   function planWarningText(warning) {
-    const reasons = (warning.reasons || []).map(eligibilityReasonLabel).join("、");
-    const item = warning.item_name ? `「${warning.item_name}」` : "";
-    switch (warning.code) {
+    const safeWarning = warning && typeof warning === "object" ? warning : {};
+    const reasons = warningReasons(safeWarning);
+    const item = safeWarning.item_name ? `「${safeWarning.item_name}」` : "";
+    switch (safeWarning.code) {
       case "requested_item_ineligible":
         return `⚠ 買家指定品${item}不符合資格：${reasons}。`;
       case "requested_item_unfit":
@@ -1316,99 +1304,267 @@
         return "⚠ 切割器取得方式待確認：暫不扣房主成本，需切割器物品暫列入候選。";
       case "postal_van_price_unconfirmed":
         return `⚠ ${item || "郵局車"}價格尚未確認，已以暫估金額納入。`;
+      case "unsupported_legacy_actual_players":
+        return "⚠ 本場記錄的人數不在 1–4 範圍，未標示實際人數。";
+      case "recommendation_uses_approximate_plans": {
+        const players = Array.isArray(safeWarning.value) ? safeWarning.value.join("、") : "部分";
+        return `⚠ 推薦比較含近似解方案：${players} 人。`;
+      }
       default:
-        return `⚠ ${reasons || warning.code}`;
+        return `⚠ ${safeWarning.code || "方案警告"}${reasons ? `：${reasons}` : ""}`;
     }
   }
 
-  function renderOptimizerResult(box, result, players) {
-    box.innerHTML = "";
-    const secondaryTotal = planResultValue(result, "secondary_total", "secondary_value");
-    const secondaryPerPlayer = result.secondary_per_player !== undefined
-      ? result.secondary_per_player
-      : Math.floor((result.secondary_value || 0) / players);
-    const teamTotal = planResultValue(result, "team_total", "gross_value");
-    const overallPerPlayer = result.overall_per_player !== undefined
-      ? result.overall_per_player
-      : Math.floor((result.gross_value || 0) / players);
-    const cutterHostCost = planResultValue(result, "cutter_host_cost", "cutter_cost");
-    const hostTake = result.host_take !== undefined
-      ? result.host_take
-      : overallPerPlayer - (cutterHostCost || 0);
-    const estimateMark = result.has_estimates ? "（含暫估金額）" : "";
-    box.appendChild(ui.el("div", { class: "economics-summary" }, [
-      ui.el("div", {}, ["次要總價", ui.el("strong", {}, ["$" + ui.fmtMoney(secondaryTotal)])]),
-      ui.el("div", {}, [`次要每人分紅（${players} 人）`, ui.el("strong", {}, ["$" + ui.fmtMoney(secondaryPerPlayer)])]),
-      ui.el("div", { class: "economics-net" }, [
-        "團隊總收益" + estimateMark,
-        ui.el("strong", { class: "text-gold" }, ["$" + ui.fmtMoney(teamTotal)]),
-      ]),
-      ui.el("div", { class: "economics-per-player" }, [
-        `整體每人分紅（${players} 人）`,
-        ui.el("strong", { class: "text-gold" }, ["$" + ui.fmtMoney(overallPerPlayer)]),
-      ]),
-      ui.el("div", {}, ["切割器房主成本", ui.el("strong", { class: cutterHostCost ? "text-bad" : "" }, [
-        (cutterHostCost ? "−$" : "$") + ui.fmtMoney(cutterHostCost),
-      ])]),
-      ui.el("div", { class: "economics-per-player" }, [
-        "房主實收",
-        ui.el("strong", { class: "text-gold" }, ["$" + ui.fmtMoney(hostTake)]),
-      ]),
+  function planDetailList(title, values, formatter, className) {
+    const rows = Array.isArray(values) ? values : [];
+    const box = ui.el("div", { class: className || "plan-detail-list" }, [ui.el("h4", {}, [title])]);
+    if (!rows.length) {
+      box.appendChild(ui.el("div", { class: "text-dim" }, ["沒有資料"]));
+      return box;
+    }
+    box.appendChild(ui.el("ul", {}, rows.map((value) => ui.el("li", {}, [formatter(value)]))));
+    return box;
+  }
+
+  function renderPlanDetail(plan, players) {
+    const detail = ui.el("div", { class: "plan-detail-body" });
+    const exact = plan.solve_status === "exact";
+    const approximate = plan.solve_status === "approximate";
+    detail.appendChild(ui.el("div", { class: approximate ? "warn-box plan-solve-note" : "text-dim plan-solve-note" }, [
+      approximate ? "近似解：精確計算逾時。" : (exact ? "精確解：已證明最優。" : "解題狀態資料不完整。"),
+      plan.solve_note ? ` ${plan.solve_note}` : "",
     ]));
 
-    // The API gives a stable status string; retain the old boolean fallback so
-    // a cached legacy response still renders sensibly after a frontend update.
-    const approximate = result.solve_status
-      ? result.solve_status === "approximate"
-      : !!result.approximate;
-    const solveStatus = approximate
-      ? "⚠ 近似解：精確計算逾時。"
-      : "✓ 精確解：已證明最優。";
-    const solveNote = result.solve_note !== undefined ? result.solve_note : result.note;
-    box.appendChild(ui.el("div", { class: "text-dim", style: "font-size:11px; margin-top:2px;" }, [
-      solveStatus + (solveNote ? " " + solveNote : ""),
-    ]));
+    const selected = Array.isArray(plan.selected) ? plan.selected : null;
+    const capacities = Array.isArray(plan.capacity_used_per_bag) ? plan.capacity_used_per_bag : null;
+    const skipped = Array.isArray(plan.skipped) ? plan.skipped : null;
+    const excludedItems = Array.isArray(plan.excluded_items) ? plan.excluded_items : null;
+    const warnings = Array.isArray(plan.warnings) ? plan.warnings : null;
+    if (!selected || !capacities || !skipped || !excludedItems || !warnings) {
+      detail.appendChild(ui.el("div", { class: "warn-box" }, ["⚠ 方案明細資料不完整；金額比較仍可參考。"]));
+    }
 
-    const bagsWrap = ui.el("div", { class: "optimizer-bags" });
-    for (let i = 0; i < players; i++) {
-      const itemsInBag = result.selected.filter((sel) => sel.bag === i);
-      const used = result.capacity_used_per_bag[i] || 0;
-      const list = ui.el("ul", {}, itemsInBag.map((sel) => ui.el("li", {}, [
-        `${sel.item.name}　$${ui.fmtMoney(sel.item.price)}（${sel.item.bag_pct}%）`
-        + (sel.item.estimated ? "［暫估］" : "")
-        + (sel.item.is_requested ? " 🟡" : ""),
-      ])));
-      bagsWrap.appendChild(ui.el("div", { class: "bag-card" }, [
-        ui.el("h4", {}, [`背包 ${i + 1}`]),
+    const bags = ui.el("div", { class: "plan-bag-grid" });
+    for (let bag = 0; bag < players; bag += 1) {
+      const items = selected ? selected.filter((entry) => entry && entry.bag === bag) : [];
+      const used = capacities && typeof capacities[bag] === "number" && Number.isFinite(capacities[bag])
+        ? capacities[bag] : null;
+      const list = items.length
+        ? ui.el("ul", {}, items.map((entry) => ui.el("li", {}, [planItemText(entry.item)])))
+        : ui.el("div", { class: "text-dim" }, ["沒有選入物品"]);
+      const fill = used === null ? 0 : Math.max(0, Math.min(100, used));
+      bags.appendChild(ui.el("div", { class: "bag-card" }, [
+        ui.el("h4", {}, [`背包 ${bag + 1}`]),
         list,
-        ui.el("div", { class: "capacity-bar" }, [ui.el("div", { style: `width:${Math.min(100, used)}%;` })]),
-        ui.el("div", { class: "text-dim", style: "font-size:11px; margin-top:2px;" }, [`容量使用率：${ui.fmtNum(used, 1)}%`]),
+        ui.el("div", { class: "capacity-bar" }, [ui.el("div", { style: `width:${fill}%;` })]),
+        ui.el("div", { class: "text-dim plan-capacity" }, [`容量使用率：${used === null ? "—" : ui.fmtNum(used, 1) + "%"}`]),
       ]));
     }
-    box.appendChild(bagsWrap);
+    detail.appendChild(bags);
 
-    if (result.skipped && result.skipped.length) {
-      box.appendChild(ui.el("div", { class: "text-dim", style: "font-size:12px; margin-top:8px;" }, [
-        `未選入（容量不足或非最佳解）：${result.skipped.map((it) => it.name).join("、")}`,
-      ]));
+    if (skipped && skipped.length) {
+      detail.appendChild(planDetailList("未選入（容量不足或非最佳組合）", skipped, planItemText));
     }
-    const excludedItems = result.excluded_items || [];
-    const nonRequestedExcluded = excludedItems.filter((entry) => !entry.item.is_requested);
-    if (nonRequestedExcluded.length) {
-      box.appendChild(ui.el("div", { class: "warn-box" }, [
-        "⚠ 已排除不符合資格的物品："
-        + nonRequestedExcluded.map((entry) => `${entry.item.name}（${(entry.reasons || []).map(eligibilityReasonLabel).join("、")}）`).join("、"),
-      ]));
+    if (excludedItems && excludedItems.length) {
+      detail.appendChild(planDetailList("因資格無法取得", excludedItems, (entry) => {
+        const item = entry && entry.item;
+        const reasons = warningReasons(entry);
+        return `${planItemText(item)}（${reasons || "資格不符"}）`;
+      }, "plan-detail-list plan-excluded-list"));
     }
-    const warnings = result.warnings || [];
-    warnings.forEach((warning) => {
-      box.appendChild(ui.el("div", { class: "warn-box" }, [planWarningText(warning)]));
-    });
+    if (warnings) {
+      warnings.forEach((warning) => {
+        detail.appendChild(ui.el("div", { class: "warn-box" }, [planWarningText(warning)]));
+      });
+    }
+    return detail;
   }
+
+  function renderPlanComparisonWidget(runId) {
+    const serial = ++planComparisonSerial;
+    const card = ui.el("div", {
+      class: "card plan-comparison-widget", "data-run-id": String(runId), "data-plan-widget": String(serial),
+    });
+    const calculateBtn = ui.el("button", { class: "btn btn-primary", type: "button" }, ["重新計算"]);
+    const status = ui.el("div", { class: "text-dim plan-comparison-status", role: "status", "aria-live": "polite" });
+    const resultBox = ui.el("div", { class: "plan-comparison-result" });
+    card.appendChild(ui.el("div", { class: "plan-comparison-toolbar" }, [calculateBtn, status]));
+    card.appendChild(resultBox);
+
+    let requestSequence = 0;
+    let autoTimer = null;
+    let disposed = false;
+    let lastSuccessfulPayload = null;
+    const expansionOverrides = new Map();
+
+    function setStatus(message, kind) {
+      status.className = "plan-comparison-status " + (kind ? `text-${kind}` : "text-dim");
+      status.textContent = message;
+    }
+
+    function defaultExpandedPlayers(payload) {
+      const defaults = new Set();
+      if (isPlanPlayers(payload.actual_players)) defaults.add(payload.actual_players);
+      if (isPlanPlayers(payload.recommended_players)) defaults.add(payload.recommended_players);
+      return defaults;
+    }
+
+    function expandedFor(players, defaults) {
+      return expansionOverrides.has(players) ? expansionOverrides.get(players) : defaults.has(players);
+    }
+
+    function renderPayload(payload) {
+      const planByPlayers = assertPlanPayload(payload, runId);
+      const focused = document.activeElement;
+      const focusedPlayers = focused && focused._planComparisonSerial === serial
+        ? focused._planComparisonPlayers : null;
+      const defaults = defaultExpandedPlayers(payload);
+      const expandButtons = new Map();
+      resultBox.innerHTML = "";
+
+      if (Array.isArray(payload.warnings)) {
+        payload.warnings.forEach((warning) => {
+          resultBox.appendChild(ui.el("div", { class: "warn-box plan-set-warning" }, [planWarningText(warning)]));
+        });
+      }
+      if (payload.recommended_players === null) {
+        resultBox.appendChild(ui.el("div", { class: "text-dim plan-no-recommendation" }, [
+          "無推薦（所有方案次要總價皆為 $0）。",
+        ]));
+      }
+
+      const table = ui.el("table", { class: "plan-comparison-table" }, [
+        ui.el("thead", {}, [ui.el("tr", {}, [
+          "方案人數", "次要總價", "次要每人分紅", "團隊總收益", "整體每人分紅", "切割器房主成本", "房主實收",
+        ].map((label) => ui.el("th", {}, [label])))]),
+      ]);
+      const tbody = ui.el("tbody", {});
+      PLAN_PLAYERS.forEach((players) => {
+        const plan = planByPlayers.get(players);
+        const expanded = expandedFor(players, defaults);
+        const detailId = `plan-comparison-${serial}-${players}`;
+        const badges = [];
+        if (payload.actual_players === players) badges.push(ui.el("span", { class: "badge" }, ["實際人數"]));
+        if (payload.recommended_players === players) badges.push(ui.el("span", { class: "badge badge-good" }, ["推薦"]));
+        if (plan.solve_status === "exact") badges.push(ui.el("span", { class: "badge" }, ["精確"]));
+        else if (plan.solve_status === "approximate") badges.push(ui.el("span", { class: "badge badge-pending" }, ["近似"]));
+        else badges.push(ui.el("span", { class: "badge badge-pending" }, ["資料不完整"]));
+        if (plan.has_estimates) badges.push(ui.el("span", { class: "badge badge-pending" }, ["含暫估"]));
+        const expandAction = expanded ? "收合明細" : "展開明細";
+        const expandBtn = ui.el("button", {
+          class: "btn btn-secondary plan-expand-toggle", type: "button",
+          "aria-expanded": String(expanded), "aria-controls": detailId,
+          "aria-label": `${players} 人方案：${expandAction}`, "data-players": String(players),
+        }, [expandAction]);
+        expandBtn._planComparisonSerial = serial;
+        expandBtn._planComparisonPlayers = players;
+        expandBtn.addEventListener("click", () => {
+          const defaultValue = defaults.has(players);
+          const next = !expandedFor(players, defaults);
+          if (next === defaultValue) expansionOverrides.delete(players);
+          else expansionOverrides.set(players, next);
+          renderPayload(payload);
+        });
+        expandButtons.set(players, expandBtn);
+        tbody.appendChild(ui.el("tr", { class: "plan-comparison-row", "data-players": String(players) }, [
+          ui.el("td", {}, [ui.el("div", { class: "plan-player-cell" }, [
+            ui.el("strong", {}, [`${players} 人`]), expandBtn, ui.el("span", { class: "plan-badges" }, badges),
+          ])]),
+          ui.el("td", {}, [planMoneyText(plan.secondary_total)]),
+          ui.el("td", {}, [planMoneyText(plan.secondary_per_player)]),
+          ui.el("td", { class: "text-gold" }, [planMoneyText(plan.team_total)]),
+          ui.el("td", { class: "text-gold" }, [planMoneyText(plan.overall_per_player)]),
+          ui.el("td", { class: plan.cutter_host_cost > 0 ? "text-bad" : "" }, [planMoneyText(plan.cutter_host_cost, { cutter: true })]),
+          ui.el("td", { class: "text-gold" }, [planMoneyText(plan.host_take)]),
+        ]));
+        const detailRow = ui.el("tr", { class: "plan-comparison-detail", id: detailId, "data-players": String(players) }, [
+          ui.el("td", { colspan: "7" }, [renderPlanDetail(plan, players)]),
+        ]);
+        detailRow.hidden = !expanded;
+        tbody.appendChild(detailRow);
+      });
+      table.appendChild(tbody);
+      resultBox.appendChild(ui.el("div", { class: "table-wrap" }, [table]));
+      if (focusedPlayers !== null && expandButtons.has(focusedPlayers)) {
+        const target = expandButtons.get(focusedPlayers);
+        if (typeof target.focus === "function") target.focus();
+      }
+    }
+
+    function renderInitialError(message) {
+      resultBox.innerHTML = "";
+      resultBox.appendChild(ui.el("div", { class: "warn-box plan-comparison-error" }, [`計算失敗：${message}`]));
+    }
+
+    async function calculateNow() {
+      if (disposed) return;
+      if (autoTimer !== null) {
+        clearTimeout(autoTimer);
+        autoTimer = null;
+      }
+      const sequence = ++requestSequence;
+      calculateBtn.disabled = true;
+      card.setAttribute("aria-busy", "true");
+      setStatus(lastSuccessfulPayload ? "重新計算中…" : "計算四套方案中…");
+      try {
+        const payload = await App.api.plans(runId);
+        if (disposed || sequence !== requestSequence) return;
+        assertPlanPayload(payload, runId);
+        renderPayload(payload);
+        lastSuccessfulPayload = payload;
+        setStatus("方案已更新");
+      } catch (e) {
+        if (disposed || sequence !== requestSequence) return;
+        const message = e && e.message ? e.message : String(e || "未知錯誤");
+        if (lastSuccessfulPayload) {
+          setStatus(`更新失敗，仍顯示上次結果：${message}`, "bad");
+        } else {
+          renderInitialError(message);
+          setStatus(`計算失敗：${message}`, "bad");
+        }
+      } finally {
+        if (!disposed && sequence === requestSequence) {
+          calculateBtn.disabled = false;
+          card.setAttribute("aria-busy", "false");
+        }
+      }
+    }
+
+    function scheduleRecalculate() {
+      if (disposed) return;
+      if (autoTimer !== null) clearTimeout(autoTimer);
+      autoTimer = setTimeout(() => {
+        autoTimer = null;
+        calculateNow();
+      }, 180);
+    }
+
+    function destroy() {
+      if (disposed) return;
+      disposed = true;
+      requestSequence += 1;
+      if (autoTimer !== null) clearTimeout(autoTimer);
+      autoTimer = null;
+      calculateBtn.disabled = true;
+      card.setAttribute("aria-busy", "false");
+    }
+
+    calculateBtn.addEventListener("click", calculateNow);
+    card.recalculate = scheduleRecalculate;
+    card.recalculateNow = calculateNow;
+    card.destroy = destroy;
+    // 只建立一個可取消的初次 timer；沒有輪詢或常駐 background job。
+    setStatus("計算四套方案中…");
+    calculateBtn.disabled = true;
+    card.setAttribute("aria-busy", "true");
+    scheduleRecalculate();
+    return card;
+  }
+
 
   global.App = global.App || {};
   App.runs = {
-    init, buildSightingsTable, makeSightingOpts, renderOptimizerWidget, reconcileSightingsTable,
+    init, buildSightingsTable, makeSightingOpts, renderPlanComparisonWidget, reconcileSightingsTable,
     renderRunFieldsCard, findSwapPartner, swapPresumedLocations,
     createSightingSortState, advanceSightingSort, sortedSightings,
   };
