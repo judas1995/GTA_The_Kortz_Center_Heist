@@ -74,12 +74,12 @@
   - Commit：`docs(test): document v4 behavior and complete coverage`
   - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 1 次 finding 修正往復，第二輪 Review 通過。
 
-- [ ] **8. Browser QA、候選 exe 與 QA 報告**
+- [x] **8. Browser QA、候選 exe 與 QA 報告**
   - 依賴：7。
   - 範圍：完成 browser QA，涵蓋 v4 主要流程與邊界情況；建置並驗證 Windows x64 架構的候選 exe（不進版控）；產出可追溯 QA 報告與必要證據。此項 completion commit 必須是 review 通過的 final candidate/readiness commit，供項目 9 的 tag 指向。
   - 驗收：QA 報告列出環境、測項、結果與已知限制；候選 exe 的 Windows x64 架構與可啟動核心流程均經驗證；阻斷問題皆修正並重測；completion commit 已通過 review 並明確作為 final candidate/readiness tag target；產物未被暫存或提交。
   - Commit：`test(qa): validate v4 candidate build and record browser QA`
-  - 實際模型紀錄：Plan = pending；Execute = pending；Review = pending；仲裁／finding 往復 = pending。
+  - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = B16 Windows 埠回退 blocker 1 次 finding 修正往復、第二輪 Review 通過；final QA 證據 1 次 finding 修正往復、第二輪 Review 通過。
 
 - [ ] **9. 發佈閘門：使用者更新資料後才打包／Release**
   - 依賴：8，以及使用者明確回覆「資料更新完成」。
