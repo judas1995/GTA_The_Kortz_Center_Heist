@@ -67,12 +67,12 @@
   - Commit：`feat(ui): compare four crew plans with expandable bag details`（功能 commit 必須包含本項測試）。
   - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 2 次 finding 修正往復，第三輪 Review 通過。
 
-- [ ] **7. 文件、規格與完整自動化測試**
+- [x] **7. 文件、規格與完整自動化測試**
   - 依賴：1、2、3、4、5、6。
   - 範圍：更新 README 與 SPEC，涵蓋 v4 規則、限制、計算與操作；只補足前六項無法各自覆蓋的跨模組整合／UI 測試，並執行完整 test suite（各功能項目的直接測試必須已隨其 commit 完成）。
   - 驗收：文件與實作一致；跨模組整合／UI 邊界有測試；完整 suite 通過，且不把本應屬於項目 1–6 的功能測試延後到本項。
   - Commit：`docs(test): document v4 behavior and complete coverage`
-  - 實際模型紀錄：Plan = pending；Execute = pending；Review = pending；仲裁／finding 往復 = pending。
+  - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 1 次 finding 修正往復，第二輪 Review 通過。
 
 - [ ] **8. Browser QA、候選 exe 與 QA 報告**
   - 依賴：7。

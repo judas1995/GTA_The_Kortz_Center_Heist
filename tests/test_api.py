@@ -1750,10 +1750,11 @@ def test_runs_js_normalizes_dom_before_sending_player_values():
         """
     )
     completed = subprocess.run(
-        ["node", "-e", script, str(runs_js)],
+        ["node", "--max-old-space-size=64", "-e", script, str(runs_js)],
         check=False,
         capture_output=True,
         text=True,
+        timeout=15,
     )
     assert completed.returncode == 0, completed.stderr or completed.stdout
 

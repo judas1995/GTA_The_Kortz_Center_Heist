@@ -8,9 +8,73 @@ at 64 MB with a subprocess timeout.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import textwrap
 from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from app.api import create_app
+
+
+def _real_plan_payload(tmp_path: Path) -> dict:
+    """Create one API-owned plan-set fixture for the JavaScript bridge."""
+
+    app = create_app(base_dir=tmp_path / "api", optimizer_timeout_seconds=0)
+    client = TestClient(app)
+    with client:
+        two_player = client.post(
+            "/api/items",
+            json={"name": "雙人指定貨", "bag_pct": 10, "requires_two_players": True},
+        ).json()
+        cutter = client.post(
+            "/api/items",
+            json={"name": "切割器指定貨", "bag_pct": 30, "requires_cutter": True},
+        ).json()
+        ordinary = client.post(
+            "/api/items",
+            json={"name": "普通 30% 貨", "bag_pct": 30},
+        ).json()
+        run = client.post("/api/runs", json={"players": 2}).json()
+        for item, price, requested in (
+            (two_player, 70, True),
+            (cutter, 60, True),
+            (ordinary, 50, False),
+        ):
+            response = client.post(
+                "/api/sightings",
+                json={
+                    "run_id": run["id"],
+                    "item_id": item["id"],
+                    "price": price,
+                    "is_requested": requested,
+                },
+            )
+            assert response.status_code == 201
+        response = client.put(
+            f"/api/runs/{run['id']}",
+            json={
+                "primary_price": 100,
+                "primary_bonus_4x": True,
+                "cutter_mode": "not_acquired",
+                "postal_van_enabled": True,
+                "postal_van_price": 120,
+                "postal_van_price_confirmed": False,
+            },
+        )
+        assert response.status_code == 200
+        response = client.get(f"/api/plans/{run['id']}")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["run_id"] == run["id"]
+    assert payload["actual_players"] == 2
+    assert payload["recommended_players"] == 1
+    assert payload["effective_primary"] == 400
+    assert [plan["players"] for plan in payload["plans"]] == [1, 2, 3, 4]
+    assert all(plan["solve_status"] == "approximate" for plan in payload["plans"])
+    return payload
 
 
 def test_plan_comparison_widget_contract_and_lifecycle(tmp_path: Path):
@@ -24,6 +88,10 @@ def test_plan_comparison_widget_contract_and_lifecycle(tmp_path: Path):
     style_source = style_css.read_text(encoding="utf-8")
     assert ".field-inline {" in style_source
     assert ".field-inline input {" in style_source
+    real_payload_path = tmp_path / "real_plans_api_payload.json"
+    real_payload_path.write_text(
+        json.dumps(_real_plan_payload(tmp_path), ensure_ascii=False), encoding="utf-8"
+    )
 
     script = textwrap.dedent(
         r"""
@@ -111,6 +179,31 @@ def test_plan_comparison_widget_contract_and_lifecycle(tmp_path: Path):
         }
         function buttonByPlayers(root, players) {
           return walk(root).find((node) => node.tag === "button" && node["data-players"] === String(players));
+        }
+        function rowByPlayers(root, players) {
+          return classNodes(root, "plan-comparison-row").find((node) => node["data-players"] === String(players));
+        }
+        function money(value, cutter) {
+          const amount = `$${Number(Math.abs(value)).toLocaleString("en-US")}`;
+          return value < 0 || (cutter && value > 0) ? `−${amount}` : amount;
+        }
+        function assertCanonicalRow(root, plan) {
+          const row = rowByPlayers(root, plan.players);
+          assert(row, `missing ${plan.players}-player row`);
+          assert.deepStrictEqual(row.children.slice(1).map(textOf), [
+            money(plan.secondary_total),
+            money(plan.secondary_per_player),
+            money(plan.team_total),
+            money(plan.overall_per_player),
+            money(plan.cutter_host_cost, true),
+            money(plan.host_take),
+          ], `${plan.players}-player row must use all six canonical fields in order`);
+        }
+        function selectedItem(plan, name) {
+          return (plan.selected || []).find((entry) => entry && entry.item && entry.item.name === name);
+        }
+        function excludedItem(plan, name) {
+          return (plan.excluded_items || []).find((entry) => entry && entry.item && entry.item.name === name);
         }
 
         let nextTimer = 1;
@@ -231,6 +324,7 @@ def test_plan_comparison_widget_contract_and_lifecycle(tmp_path: Path):
         context.window = context;
         vm.createContext(context);
         vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), context);
+        const realPayload = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
 
         async function render(runId, nextPayload) {
           planHandler = async (id) => nextPayload || payload(id);
@@ -257,7 +351,8 @@ def test_plan_comparison_widget_contract_and_lifecycle(tmp_path: Path):
           assert.strictEqual(walk(active).filter((node) => node.tag === "input" && node.type === "number").length, 0);
           assert(!activeText.includes("淨收益"), activeText);
           assert(!activeText.includes("999,999"), activeText);
-          for (const expected of ["$101", "$202", "$602", "$301", "−$70", "−$5", "實際人數", "推薦", "精確", "近似", "含暫估"]) {
+          first.plans.forEach((plan) => assertCanonicalRow(active, plan));
+          for (const expected of ["實際人數", "推薦", "精確", "近似", "含暫估"]) {
             assert(activeText.includes(expected), `missing ${expected}: ${activeText}`);
           }
           assert.strictEqual(detailByPlayers(active, 1).hidden, true);
@@ -272,6 +367,70 @@ def test_plan_comparison_widget_contract_and_lifecycle(tmp_path: Path):
           assert(activeText.includes("未選入（容量不足或非最佳組合）"), activeText);
           assert(activeText.includes("因資格無法取得"), activeText);
           assert(activeText.includes("推薦比較含近似解方案：4 人"), activeText);
+
+          // A real API payload crosses the Python/JSON/Node boundary without
+          // copying solver rules into this harness.  Its exact displayed cells
+          // make field swaps and retired aliases observable immediately.
+          assert.strictEqual(realPayload.actual_players, 2);
+          assert.strictEqual(realPayload.recommended_players, 1);
+          assert.strictEqual(realPayload.effective_primary, 400);
+          assert.deepStrictEqual(realPayload.plans.map((plan) => plan.players), [1, 2, 3, 4]);
+          assert(realPayload.plans.every((plan) => plan.solve_status === "approximate"));
+          assert(!realPayload.plans.some((plan) => ["net_value", "secondary_value", "gross_value", "cutter_cost", "per_player_value"].some((key) => Object.hasOwn(plan, key))));
+          const realOne = realPayload.plans.find((plan) => plan.players === 1);
+          const realTwo = realPayload.plans.find((plan) => plan.players === 2);
+          const ordinary = selectedItem(realOne, "普通 30% 貨");
+          const postal = selectedItem(realOne, "郵局車");
+          const twoPlayerExcluded = excludedItem(realOne, "雙人指定貨");
+          const cutterExcluded = excludedItem(realOne, "切割器指定貨");
+          assert(ordinary, "ordinary 30% item must remain selectable without a cutter");
+          assert.strictEqual(ordinary.item.bag_pct, 30);
+          assert.strictEqual(ordinary.item.requires_cutter, false);
+          assert.strictEqual(ordinary.item.requires_two_players, false);
+          assert(postal, "postal van must be selected in this fixture");
+          assert.strictEqual(postal.item.kind, "postal_van");
+          assert.strictEqual(postal.item.bag_pct, 30);
+          assert.strictEqual(postal.item.estimated, true);
+          assert.deepStrictEqual(twoPlayerExcluded.reasons, ["requires_two_players"]);
+          assert.deepStrictEqual(cutterExcluded.reasons, ["requires_cutter"]);
+          assert(selectedItem(realTwo, "雙人指定貨"), "two-player item becomes eligible at two players");
+          assert(realOne.warnings.some((warning) => warning.code === "requested_item_ineligible" && warning.item_name === "雙人指定貨"));
+          assert(realOne.warnings.some((warning) => warning.code === "requested_item_ineligible" && warning.item_name === "切割器指定貨"));
+          assert(realOne.warnings.some((warning) => warning.code === "postal_van_price_unconfirmed"));
+          assert(realPayload.warnings.some((warning) => warning.code === "recommendation_uses_approximate_plans"));
+
+          const realCallsBefore = planCalls.length;
+          planHandler = async (runId) => {
+            assert.strictEqual(runId, realPayload.run_id);
+            return realPayload;
+          };
+          const realWidget = context.App.runs.renderPlanComparisonWidget(realPayload.run_id);
+          await flushTimers();
+          await settle();
+          assert.strictEqual(planCalls.length, realCallsBefore + 1, "real plan set loads once");
+          assert.deepStrictEqual(classNodes(realWidget, "plan-comparison-row").map((row) => row["data-players"]), ["1", "2", "3", "4"]);
+          realPayload.plans.forEach((plan) => assertCanonicalRow(realWidget, plan));
+          assert.strictEqual(detailByPlayers(realWidget, 1).hidden, false, "recommended detail expands by default");
+          assert.strictEqual(detailByPlayers(realWidget, 2).hidden, false, "actual-player detail expands by default");
+          assert.strictEqual(detailByPlayers(realWidget, 3).hidden, true);
+          assert.strictEqual(detailByPlayers(realWidget, 4).hidden, true);
+          const realText = textOf(realWidget);
+          assert(!realText.includes("淨收益"));
+          assert(realText.includes("推薦"));
+          assert(realText.includes("實際人數"));
+          assert(realText.includes("近似"));
+          assert(realText.includes("含暫估"));
+          assert(realText.includes("推薦比較含近似解方案"));
+          const realOneText = textOf(detailByPlayers(realWidget, 1));
+          const realTwoText = textOf(detailByPlayers(realWidget, 2));
+          assert(realOneText.includes("普通 30% 貨"));
+          assert(realOneText.includes("郵局車"));
+          assert(realOneText.includes("價格尚未確認"));
+          assert(realOneText.includes("雙人指定貨"));
+          assert(realOneText.includes("切割器指定貨"));
+          assert(realOneText.includes("需要至少兩名玩家"));
+          assert(realOneText.includes("需要切割器"));
+          assert(realTwoText.includes("雙人指定貨"));
 
           const history = await render(11, payload(11, { actual: 1, recommended: 1, warnings: [] }));
           const activeIds = classNodes(active, "plan-comparison-detail").map((node) => node.id);
@@ -369,10 +528,12 @@ def test_plan_comparison_widget_contract_and_lifecycle(tmp_path: Path):
     script_file = tmp_path / "plan_comparison_ui.js"
     script_file.write_text(script, encoding="utf-8")
     completed = subprocess.run(
-        ["node", "--max-old-space-size=64", str(script_file), str(runs_js)],
+        ["node", "--max-old-space-size=64", str(script_file), str(runs_js), str(real_payload_path)],
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=15,
     )
     assert completed.returncode == 0, completed.stderr or completed.stdout

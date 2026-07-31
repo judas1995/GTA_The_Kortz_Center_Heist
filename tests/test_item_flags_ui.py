@@ -254,6 +254,12 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
           assert.strictEqual(body.requires_two_players, twoPlayers);
           assert.strictEqual(body.requires_cutter, cutter);
         }
+        // MiniDOM nodes form parent/child cycles.  Compare their identity as a
+        // boolean so a failed assertion never asks Node to pretty-print the
+        // whole cyclic tree (which can consume a large amount of memory).
+        function assertSameNode(actual, expected, message) {
+          assert.strictEqual(actual === expected, true, message);
+        }
 
         (async () => {
           const { state } = context.App;
@@ -520,7 +526,7 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
           // identity while keeping the active name/flag sort order coherent.
           state.upsertItem({ ...state.itemById(1), name: "D sync", requires_two_players: true, requires_cutter: false });
           const readonlyAfterCatalog = findAll(document.getElementById("stats-content"), (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
-          assert.strictEqual(readonlyAfterCatalog, readonly, "read-only catalog sync keeps the row node");
+          assertSameNode(readonlyAfterCatalog, readonly, "read-only catalog sync keeps the row node");
           readonlyCells = elementChildren(readonly);
           assert.strictEqual(readonlyCells[0].textContent, "D sync");
           assert.strictEqual(readonlyCells[3].textContent, "是");
@@ -541,7 +547,7 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
           assert.strictEqual(flagsAreSorted(), "011", "flag sort initially orders false before true");
           readonly = findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
           state.upsertItem({ ...state.itemById(1), requires_two_players: false, requires_cutter: true });
-          assert.strictEqual(findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0], readonly, "flag-sort reconciliation moves rather than rebuilds a row");
+          assertSameNode(findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0], readonly, "flag-sort reconciliation moves rather than rebuilds a row");
           assert.strictEqual(flagsAreSorted(), "001", "changed flag reorders existing rows");
           state.upsertItem({ id: 71, name: "E item", bag_pct: 15, location_ids: [], type: "secondary", requires_two_players: false, requires_cutter: false });
           assert(findAll(statsRoot, (node) => attrValue(node, "data-item-id") === "71").length, "new flag-sorted row is rendered");
@@ -554,7 +560,7 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
           const pendingSortSave = mapTwo.dispatch("change");
           pendingSortUpdate.resolve({ ...state.itemById(1), requires_two_players: true, requires_cutter: true });
           await pendingSortSave;
-          assert.strictEqual(findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0], readonlyBeforePendingSort, "pending settle keeps the read-only row node");
+          assertSameNode(findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0], readonlyBeforePendingSort, "pending settle keeps the read-only row node");
           assert.strictEqual(flagsAreSorted(), "0011", "pending server truth restores the active flag sort");
           assert.strictEqual(elementChildren(readonlyBeforePendingSort)[3].textContent, "是");
           state.upsertItem({ ...state.itemById(1), requires_two_players: false, requires_cutter: true });
@@ -582,7 +588,7 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
           assert.strictEqual(state.itemById(1).requires_cutter, false, "stats PUT uses server truth globally");
           assert.strictEqual(editable.isConnected, true, "flag success keeps the stats row connected");
           assert.strictEqual(statsTwo.isConnected, true, "flag success keeps the focused checkbox connected");
-          assert.strictEqual(document.activeElement, statsTwo, "flag success restores checkbox focus");
+          assertSameNode(document.activeElement, statsTwo, "flag success restores checkbox focus");
           assert.strictEqual(mapCutter.checked, false, "settle syncs server truth back to map");
           editable = findAll(document.getElementById("stats-content"), (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
           [statsTwo, statsCutter] = flagsIn(editable);
@@ -605,7 +611,7 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
           await mapSavingWithStatsOpen;
           assert.strictEqual(statsTwo.checked, false);
           assert.strictEqual(statsCutter.checked, true);
-          assert.strictEqual(findAll(document.getElementById("stats-content"), (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0], editable);
+          assertSameNode(findAll(document.getElementById("stats-content"), (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0], editable);
 
           // External item master changes update the active editor in place. A new
           // secondary gets a zero-stat row; primary/deleted items are removed.
@@ -613,7 +619,7 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
           state.upsertItem({ ...state.itemById(1), name: "跨入口即時", bag_pct: 25, requires_two_players: true, requires_cutter: false });
           const editableName = findAll(editable, (node) => node.tag === "input" && node.type === "text")[0];
           assert.strictEqual(editableName.value, "跨入口即時");
-          assert.strictEqual(document.activeElement, statsCutter);
+          assertSameNode(document.activeElement, statsCutter, "external catalog sync preserves checkbox focus");
           assert.strictEqual(statsCutter.isConnected, true);
           const externalItem = state.upsertItem({ id: 77, name: "外部新增", bag_pct: 30, location_ids: [], type: "secondary", requires_two_players: false, requires_cutter: true });
           assert(findAll(document.getElementById("stats-content"), (node) => attrValue(node, "data-item-id") === "77").length, "external secondary gets zero-stat row");
@@ -730,9 +736,10 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
     script_file = tmp_path / "item_flags_ui_contract.js"
     script_file.write_text(script, encoding="utf-8")
     completed = subprocess.run(
-        ["node", str(script_file), str(state_js), str(map_js), str(stats_js)],
+        ["node", "--max-old-space-size=64", str(script_file), str(state_js), str(map_js), str(stats_js)],
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     assert completed.returncode == 0, completed.stderr or completed.stdout
