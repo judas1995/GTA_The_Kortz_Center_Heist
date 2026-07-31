@@ -140,6 +140,7 @@ def test_optimizer_includes_primary_bonus_cutter_cost_postal_van_and_per_player(
                 "location_ids": [loc["id"]],
                 "bag_pct": 30,
                 "type": "secondary",
+                "requires_cutter": True,
             },
         ).json()
         seventy = client.post(
@@ -177,8 +178,10 @@ def test_optimizer_includes_primary_bonus_cutter_cost_postal_van_and_per_player(
         assert purchased["primary_value"] == 400000
         assert purchased["gross_value"] == 880000
         assert purchased["cutter_cost"] == 70000
-        assert purchased["net_value"] == 810000
-        assert purchased["per_player_value"] == 405000
+        assert purchased["secondary_per_player"] == 240000
+        assert purchased["per_player_value"] == 440000
+        assert purchased["host_take"] == 370000
+        assert "net_value" not in purchased
         assert purchased["has_estimates"] is True
 
         client.put(
@@ -190,7 +193,6 @@ def test_optimizer_includes_primary_bonus_cutter_cost_postal_van_and_per_player(
         assert selected_names == {"郵局車", "一般 70% 物品"}
         assert [row["name"] for row in no_cutter["excluded_cutter_items"]] == ["一般 30% 物品"]
         assert no_cutter["cutter_cost"] == 0
-        assert no_cutter["net_value"] == 750000
         assert no_cutter["per_player_value"] == 750000
 
 
@@ -1746,10 +1748,21 @@ def test_runs_js_normalizes_dom_before_sending_player_values():
             context.App.api.optimize = async (_runId, players) => {
               sent = players;
               return {
-                secondary_value: 0, primary_value: 0, cutter_cost: 0, net_value: 0,
-                per_player_value: 0, has_estimates: false, cutter_pending: false,
-                note: "", selected: [], skipped: [], requested_unfit: [],
-                excluded_cutter_items: [], capacity_used_per_bag: Array(players).fill(0),
+                players,
+                secondary_total: 0, secondary_per_player: 0,
+                effective_primary: 0, team_total: 0, overall_per_player: 0,
+                cutter_host_cost: 0, host_take: 0, has_estimates: false,
+                solve_status: "exact", solve_note: "",
+                selected: [], skipped: [], requested_unfit: [], warnings: [],
+                excluded_items: [{
+                  item: {
+                    uid: "fixture-excluded", name: "fixture excluded", price: 0,
+                    bag_pct: 1, is_requested: false, kind: "sighting", estimated: false,
+                    requires_two_players: false, requires_cutter: true,
+                  },
+                  reasons: ["requires_cutter"],
+                }],
+                capacity_used_per_bag: Array(players).fill(0),
               };
             };
             const card = context.App.runs.renderOptimizerWidget(1, 3);
@@ -1886,19 +1899,22 @@ def test_runs_js_optimizer_status_distinguishes_exact_and_timeout_fallback():
         vm.createContext(context);
         vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), context);
 
-        function result(approximate, note) {
+        function result(approximate, note, warnings = []) {
           return {
-            approximate, note,
-            secondary_value: 0, primary_value: 0, cutter_cost: 0, net_value: 0,
-            per_player_value: 0, has_estimates: false, cutter_pending: false,
-            selected: [], skipped: [], requested_unfit: [], excluded_cutter_items: [],
-            capacity_used_per_bag: [0],
+            solve_status: approximate ? "approximate" : "exact", solve_note: note,
+            secondary_total: 101, secondary_per_player: 50,
+            effective_primary: 304, team_total: 405, overall_per_player: 202,
+            cutter_host_cost: 70, host_take: 132, has_estimates: false,
+            // Contradictory legacy aliases prove canonical fields win when present.
+            secondary_value: 999, gross_value: 999, cutter_cost: 999, per_player_value: 999,
+            selected: [], skipped: [], requested_unfit: [], excluded_items: [], warnings,
+            capacity_used_per_bag: [0, 0],
           };
         }
 
-        async function render(response) {
+        async function render(response, players = 2) {
           context.App.api.optimize = async () => response;
-          const card = context.App.runs.renderOptimizerWidget(1, 1);
+          const card = context.App.runs.renderOptimizerWidget(1, players);
           while (queued.length) await queued.shift()();
           return allText(card);
         }
@@ -1907,10 +1923,53 @@ def test_runs_js_optimizer_status_distinguishes_exact_and_timeout_fallback():
           const exact = await render(result(false, "已證明為精確最優解。"));
           assert(exact.includes("精確解"), exact);
           assert(!exact.includes("精確計算逾時"), exact);
+          for (const label of ["次要總價", "次要每人分紅", "團隊總收益", "整體每人分紅", "切割器房主成本", "房主實收"]) {
+            assert(exact.includes(label), exact);
+          }
+          for (const mapped of [
+            "次要總價$101", "次要每人分紅（2 人）$50", "團隊總收益$405",
+            "整體每人分紅（2 人）$202", "切割器房主成本−$70", "房主實收$132",
+          ]) {
+            assert(exact.includes(mapped), exact);
+          }
+          assert(!exact.includes("淨收益"), exact);
 
           const approximate = await render(result(true, "精確計算逾時，已改用可行近似解。"));
           assert(approximate.includes("近似解"), approximate);
           assert(approximate.includes("精確計算逾時"), approximate);
+
+          const warningResult = result(false, "", [
+            {
+              code: "requested_item_ineligible", item_name: "指定品",
+              reasons: ["requires_two_players", "requires_cutter"],
+            },
+            { code: "cutter_mode_pending", reasons: ["cutter_mode_pending"] },
+          ]);
+          warningResult.excluded_items = [{
+            item: { name: "一般排除品", is_requested: false },
+            reasons: ["requires_cutter"],
+          }];
+          const warnings = await render(warningResult);
+          assert(warnings.includes("買家指定品「指定品」不符合資格：需要至少兩名玩家、需要切割器"), warnings);
+          assert(warnings.includes("切割器取得方式待確認"), warnings);
+          assert(warnings.includes("一般排除品（需要切割器）"), warnings);
+
+          const cachedLegacy = await render({
+            approximate: false, note: "cached legacy",
+            secondary_value: 100, primary_value: 300, gross_value: 400,
+            cutter_cost: 70,
+            // This old field already deducted cutter and must never drive either split.
+            per_player_value: 165,
+            has_estimates: false, selected: [], skipped: [], requested_unfit: [],
+            excluded_cutter_items: [], capacity_used_per_bag: [0, 0],
+          });
+          for (const mapped of [
+            "次要總價$100", "次要每人分紅（2 人）$50", "團隊總收益$400",
+            "整體每人分紅（2 人）$200", "切割器房主成本−$70", "房主實收$130",
+          ]) {
+            assert(cachedLegacy.includes(mapped), cachedLegacy);
+          }
+          assert(!cachedLegacy.includes("$165"), cachedLegacy);
         })().catch((error) => {
           console.error(error);
           process.exitCode = 1;
@@ -1972,12 +2031,17 @@ def test_optimizer_requires_explicit_what_if_players_for_legacy_imported_run(tmp
 
         omitted = client.get(f"/api/optimizer/{legacy['id']}")
         explicit = client.get(f"/api/optimizer/{legacy['id']}?players=1")
+        plan_set = client.get(f"/api/plans/{legacy['id']}")
         unchanged = client.get(f"/api/runs/{legacy['id']}")
 
     assert omitted.status_code == 422
     assert "players=1" in omitted.json()["detail"]
     assert explicit.status_code == 200
     assert explicit.json()["players"] == 1
+    assert plan_set.status_code == 200
+    assert plan_set.json()["actual_players"] is None
+    assert plan_set.json()["warnings"][0]["code"] == "unsupported_legacy_actual_players"
+    assert [plan["players"] for plan in plan_set.json()["plans"]] == [1, 2, 3, 4]
     assert unchanged.json()["players"] == 5
 
 
@@ -2064,6 +2128,7 @@ def test_postal_van_uid_uses_deterministic_suffix_when_imported_sighting_uses_ba
         )
         first = client.get(f"/api/optimizer/{run['id']}")
         second = client.get(f"/api/optimizer/{run['id']}")
+        plan_set = client.get(f"/api/plans/{run['id']}")
 
     assert run["id"] == 1
     assert first.status_code == second.status_code == 200
@@ -2073,3 +2138,108 @@ def test_postal_van_uid_uses_deterministic_suffix_when_imported_sighting_uses_ba
         ("postal-van:1", 0),
         ("postal-van:1:2", 0),
     ]
+    assert plan_set.status_code == 200
+    postal_uids = {
+        next(row["item"]["uid"] for row in plan["selected"] if row["item"]["kind"] == "postal_van")
+        for plan in plan_set.json()["plans"]
+    }
+    assert postal_uids == {"postal-van:1:2"}
+
+
+def test_plans_api_returns_four_snapshot_plans_and_legacy_aliases(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        two_player = client.post(
+            "/api/items",
+            json={"name": "雙人貨", "bag_pct": 10, "requires_two_players": True},
+        ).json()
+        cutter = client.post(
+            "/api/items",
+            json={"name": "切割貨", "bag_pct": 30, "requires_cutter": True},
+        ).json()
+        ordinary_thirty = client.post(
+            "/api/items",
+            json={"name": "普通 30%", "bag_pct": 30},
+        ).json()
+        run = client.post("/api/runs", json={"players": 2}).json()
+        for item, price, requested in (
+            (two_player, 70, True),
+            (cutter, 60, True),
+            (ordinary_thirty, 50, False),
+        ):
+            assert client.post(
+                "/api/sightings",
+                json={"run_id": run["id"], "item_id": item["id"], "price": price, "is_requested": requested},
+            ).status_code == 201
+        assert client.put(
+            f"/api/runs/{run['id']}",
+            json={
+                "primary_price": 100,
+                "primary_bonus_4x": True,
+                "cutter_mode": "not_acquired",
+                "postal_van_enabled": True,
+                "postal_van_price": 120,
+                "postal_van_price_confirmed": False,
+            },
+        ).status_code == 200
+
+        plan_set = client.get(f"/api/plans/{run['id']}")
+        legacy = client.get(f"/api/optimizer/{run['id']}?players=1")
+
+    assert plan_set.status_code == legacy.status_code == 200
+    payload = plan_set.json()
+    assert payload["run_id"] == run["id"]
+    assert payload["actual_players"] == 2
+    assert payload["effective_primary"] == 400
+    assert payload["cutter_mode"] == "not_acquired"
+    assert [plan["players"] for plan in payload["plans"]] == [1, 2, 3, 4]
+
+    one_player = payload["plans"][0]
+    assert all("item" in entry for entry in one_player["excluded_items"])
+    assert {entry["item"]["name"]: entry["reasons"] for entry in one_player["excluded_items"]} == {
+        "雙人貨": ["requires_two_players"],
+        "切割貨": ["requires_cutter"],
+    }
+    assert {row["item"]["name"] for row in one_player["selected"]} == {"普通 30%", "郵局車"}
+    assert one_player["has_estimates"] is True
+    assert {warning["code"] for warning in one_player["warnings"]} == {
+        "requested_item_ineligible", "postal_van_price_unconfirmed",
+    }
+    postal_uids = {
+        next(row["item"]["uid"] for row in plan["selected"] if row["item"]["kind"] == "postal_van")
+        for plan in payload["plans"]
+    }
+    assert len(postal_uids) == 1
+
+    legacy_payload = legacy.json()
+    assert legacy_payload["secondary_value"] == legacy_payload["secondary_total"]
+    assert legacy_payload["primary_value"] == legacy_payload["effective_primary"]
+    assert legacy_payload["gross_value"] == legacy_payload["team_total"]
+    assert legacy_payload["cutter_cost"] == legacy_payload["cutter_host_cost"] == 0
+    assert legacy_payload["per_player_value"] == legacy_payload["overall_per_player"]
+    assert legacy_payload["approximate"] is False
+    assert legacy_payload["note"] == legacy_payload["solve_note"]
+    assert [item["name"] for item in legacy_payload["excluded_cutter_items"]] == ["切割貨"]
+    assert "net_value" not in legacy_payload
+
+
+def test_plans_api_reads_current_item_eligibility_flags_not_sighting_snapshots(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        item = client.post(
+            "/api/items", json={"name": "動態旗標", "bag_pct": 20, "requires_cutter": True}
+        ).json()
+        run = client.post("/api/runs", json={"players": 1}).json()
+        client.post(
+            "/api/sightings",
+            json={"run_id": run["id"], "item_id": item["id"], "price": 100, "is_requested": True},
+        )
+        client.put(f"/api/runs/{run['id']}", json={"cutter_mode": "not_acquired"})
+        excluded = client.get(f"/api/plans/{run['id']}").json()["plans"][0]
+        client.put(f"/api/items/{item['id']}", json={"requires_cutter": False})
+        allowed = client.get(f"/api/plans/{run['id']}").json()["plans"][0]
+
+    assert excluded["excluded_items"][0]["reasons"] == ["requires_cutter"]
+    assert excluded["warnings"][0]["code"] == "requested_item_ineligible"
+    assert [row["item"]["name"] for row in allowed["selected"]] == ["動態旗標"]
+    assert allowed["excluded_items"] == []

@@ -39,12 +39,12 @@
   - Commit：`feat(optimizer): add time-bounded exact solve with explicit fallback`（功能 commit 必須包含本項測試）。
   - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 3 次 finding 修正往復，第四輪 Review 通過。
 
-- [ ] **3. 1–4 人方案 API、收益公式、推薦與資格限制**
+- [x] **3. 1–4 人方案 API、收益公式、推薦與資格限制**
   - 依賴：1、2。
   - 範圍：同時計算 1–4 人方案及拿法，並採用固定公式：`secondary_per_player = floor(secondary_total / N)`；`team_total = effective_primary + secondary_total`（不扣 cutter）；`overall_per_player = floor(team_total / N)`；`host_take = overall_per_player - cutter_cost`（僅已購買切割器時扣一次，未購買時 `cutter_cost = 0`）；所有餘數均不分配。以 `secondary_total ÷ N` 推薦、同分取較少人、全為 $0 不推薦。`requires_cutter` 必須完全取代以 `bag_pct == 30` 猜測切割器需求的舊規則；強制雙人／切割器／郵局車資格，且買家指定品也不能繞過資格，排除時 API 必須回傳並由 UI 顯示原因警告。
   - 驗收：每個人數有可序列化 API 結果；公式、floor、餘數不分配與切割器僅扣房主一次均有測試；單人與無切割器時排除不合資格展品；`bag_pct` 不再決定切割器資格；郵局車永遠不要求切割器且參與推薦、未確認時為暫估；不合資格的買家指定品具可回傳／可見警告原因；本項 API、規則與推薦測試通過。
   - Commit：`feat(plans): calculate eligible 1-4 player plans and recommendations`（功能 commit 必須包含本項測試）。
-  - 實際模型紀錄：Plan = pending；Execute = pending；Review = pending；仲裁／finding 往復 = pending。
+  - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型；首次 Execute agent 空轉且零檔案變更，重啟同模型替代 agent 後完成）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 2 次 finding 修正往復，第三輪 Review 通過。
 
 - [ ] **4. 地圖展品與統計展品總表的雙人／切割器 UI**
   - 依賴：1、3。

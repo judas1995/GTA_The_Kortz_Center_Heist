@@ -276,7 +276,7 @@
       cutterSelect.value = updated.cutter_mode || "";
       setValueIfNotFocused(cutterCostInput, updated.cutter_cost || 0);
       cutterCostInput.disabled = updated.cutter_mode !== "purchased";
-      cutterPending.textContent = updated.cutter_mode == null ? "⚠ 切割器方式待確認；目前不扣成本，30% 物品仍列入候選。" : "";
+      cutterPending.textContent = updated.cutter_mode == null ? "⚠ 切割器方式待確認；目前不扣成本，需切割器物品暫列入候選。" : "";
       cutterPending.style.display = updated.cutter_mode == null ? "" : "none";
 
       postalEnabledCb.checked = !!updated.postal_van_enabled;
@@ -1012,38 +1012,86 @@
     return card;
   }
 
+  function planResultValue(result, currentName, legacyName) {
+    return result[currentName] !== undefined ? result[currentName] : result[legacyName];
+  }
+
+  function eligibilityReasonLabel(reason) {
+    const labels = {
+      requires_two_players: "需要至少兩名玩家",
+      requires_cutter: "需要切割器",
+      capacity_unfit: "背包容量不足",
+      cutter_mode_pending: "切割器取得方式待確認",
+      postal_van_price_unconfirmed: "郵局車價格尚未確認",
+      unsupported_legacy_actual_players: "歷史場次人數不支援",
+      approximate_plan: "包含近似計算方案",
+    };
+    return labels[reason] || reason;
+  }
+
+  function planWarningText(warning) {
+    const reasons = (warning.reasons || []).map(eligibilityReasonLabel).join("、");
+    const item = warning.item_name ? `「${warning.item_name}」` : "";
+    switch (warning.code) {
+      case "requested_item_ineligible":
+        return `⚠ 買家指定品${item}不符合資格：${reasons}。`;
+      case "requested_item_unfit":
+        return `⚠ 買家指定品${item}裝不下：${reasons}。`;
+      case "cutter_mode_pending":
+        return "⚠ 切割器取得方式待確認：暫不扣房主成本，需切割器物品暫列入候選。";
+      case "postal_van_price_unconfirmed":
+        return `⚠ ${item || "郵局車"}價格尚未確認，已以暫估金額納入。`;
+      default:
+        return `⚠ ${reasons || warning.code}`;
+    }
+  }
+
   function renderOptimizerResult(box, result, players) {
     box.innerHTML = "";
+    const secondaryTotal = planResultValue(result, "secondary_total", "secondary_value");
+    const secondaryPerPlayer = result.secondary_per_player !== undefined
+      ? result.secondary_per_player
+      : Math.floor((result.secondary_value || 0) / players);
+    const teamTotal = planResultValue(result, "team_total", "gross_value");
+    const overallPerPlayer = result.overall_per_player !== undefined
+      ? result.overall_per_player
+      : Math.floor((result.gross_value || 0) / players);
+    const cutterHostCost = planResultValue(result, "cutter_host_cost", "cutter_cost");
+    const hostTake = result.host_take !== undefined
+      ? result.host_take
+      : overallPerPlayer - (cutterHostCost || 0);
     const estimateMark = result.has_estimates ? "（含暫估金額）" : "";
     box.appendChild(ui.el("div", { class: "economics-summary" }, [
-      ui.el("div", {}, ["背包次要目標", ui.el("strong", {}, ["$" + ui.fmtMoney(result.secondary_value)])]),
-      ui.el("div", {}, ["主目標", ui.el("strong", {}, ["$" + ui.fmtMoney(result.primary_value)])]),
-      ui.el("div", {}, ["切割器成本", ui.el("strong", { class: result.cutter_cost ? "text-bad" : "" }, [
-        (result.cutter_cost ? "−$" : "$") + ui.fmtMoney(result.cutter_cost),
-      ])]),
+      ui.el("div", {}, ["次要總價", ui.el("strong", {}, ["$" + ui.fmtMoney(secondaryTotal)])]),
+      ui.el("div", {}, [`次要每人分紅（${players} 人）`, ui.el("strong", {}, ["$" + ui.fmtMoney(secondaryPerPlayer)])]),
       ui.el("div", { class: "economics-net" }, [
-        "淨收益" + estimateMark,
-        ui.el("strong", { class: "text-gold" }, ["$" + ui.fmtMoney(result.net_value)]),
+        "團隊總收益" + estimateMark,
+        ui.el("strong", { class: "text-gold" }, ["$" + ui.fmtMoney(teamTotal)]),
       ]),
       ui.el("div", { class: "economics-per-player" }, [
-        `每人收益（${players} 人）`,
-        ui.el("strong", { class: "text-gold" }, ["$" + ui.fmtMoney(result.per_player_value)]),
+        `整體每人分紅（${players} 人）`,
+        ui.el("strong", { class: "text-gold" }, ["$" + ui.fmtMoney(overallPerPlayer)]),
+      ]),
+      ui.el("div", {}, ["切割器房主成本", ui.el("strong", { class: cutterHostCost ? "text-bad" : "" }, [
+        (cutterHostCost ? "−$" : "$") + ui.fmtMoney(cutterHostCost),
+      ])]),
+      ui.el("div", { class: "economics-per-player" }, [
+        "房主實收",
+        ui.el("strong", { class: "text-gold" }, ["$" + ui.fmtMoney(hostTake)]),
       ]),
     ]));
 
-    if (result.cutter_pending) {
-      box.appendChild(ui.el("div", { class: "warn-box" }, [
-        "⚠ 切割器取得方式尚未設定：目前不扣成本，並暫時讓一般 30% 物品參與最佳化。",
-      ]));
-    }
-
-    // #2：精確搜尋正常完成時明示「精確解」；只有後端真的逾時並 fallback
-    // 時才稱為近似解，避免把已證明最優的答案錯標成啟發式結果。
-    const solveStatus = result.approximate
+    // The API gives a stable status string; retain the old boolean fallback so
+    // a cached legacy response still renders sensibly after a frontend update.
+    const approximate = result.solve_status
+      ? result.solve_status === "approximate"
+      : !!result.approximate;
+    const solveStatus = approximate
       ? "⚠ 近似解：精確計算逾時。"
       : "✓ 精確解：已證明最優。";
+    const solveNote = result.solve_note !== undefined ? result.solve_note : result.note;
     box.appendChild(ui.el("div", { class: "text-dim", style: "font-size:11px; margin-top:2px;" }, [
-      solveStatus + (result.note ? " " + result.note : ""),
+      solveStatus + (solveNote ? " " + solveNote : ""),
     ]));
 
     const bagsWrap = ui.el("div", { class: "optimizer-bags" });
@@ -1064,23 +1112,23 @@
     }
     box.appendChild(bagsWrap);
 
-    if (result.requested_unfit && result.requested_unfit.length) {
-      box.appendChild(ui.el("div", { class: "warn-box" }, [
-        "⚠ 指定貨物裝不下：" + result.requested_unfit.map((it) => it.name).join("、"),
-      ]));
-    }
     if (result.skipped && result.skipped.length) {
       box.appendChild(ui.el("div", { class: "text-dim", style: "font-size:12px; margin-top:8px;" }, [
         `未選入（容量不足或非最佳解）：${result.skipped.map((it) => it.name).join("、")}`,
       ]));
     }
-    if (result.excluded_cutter_items && result.excluded_cutter_items.length) {
+    const excludedItems = result.excluded_items || [];
+    const nonRequestedExcluded = excludedItems.filter((entry) => !entry.item.is_requested);
+    if (nonRequestedExcluded.length) {
       box.appendChild(ui.el("div", { class: "warn-box" }, [
-        "未取得切割器，已排除一般 30% 物品："
-        + result.excluded_cutter_items.map((it) => it.name).join("、")
-        + "（郵局車例外）",
+        "⚠ 已排除不符合資格的物品："
+        + nonRequestedExcluded.map((entry) => `${entry.item.name}（${(entry.reasons || []).map(eligibilityReasonLabel).join("、")}）`).join("、"),
       ]));
     }
+    const warnings = result.warnings || [];
+    warnings.forEach((warning) => {
+      box.appendChild(ui.el("div", { class: "warn-box" }, [planWarningText(warning)]));
+    });
   }
 
   global.App = global.App || {};

@@ -24,7 +24,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocket
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 
-from app import config, db, models, optimizer, services
+from app import config, db, models, optimizer, plans, services
 from app import shots as shots_module
 from app.ocr import capture as ocr_capture
 from app.ocr import engine as ocr_engine
@@ -680,6 +680,83 @@ def create_app(
     # optimizer
     # -----------------------------------------------------------------
 
+    def _plan_problem_for_run(conn: sqlite3.Connection, run: dict[str, Any]) -> plans.PlanProblem:
+        """Build one immutable plan snapshot from current catalogue facts.
+
+        Sighting rows intentionally hold only the observed price/request state.
+        Eligibility lives on the item catalogue and is looked up here on every
+        request, so correcting an item's flags immediately changes every plan.
+        """
+
+        run_id = run["id"]
+        sightings = db.list_sightings_by_run(conn, run_id)
+        loot: list[plans.Loot] = []
+        for sighting in sightings:
+            if sighting["item_id"] is None:
+                continue
+            item = db.get_item(conn, sighting["item_id"])
+            if item is None or item["type"] != "secondary":
+                continue
+            loot.append(
+                plans.Loot(
+                    uid=str(sighting["uid"]),
+                    name=str(item["name"]),
+                    price=int(sighting["price"]),
+                    bag_pct=float(item["bag_pct"]),
+                    is_requested=bool(sighting["is_requested"]),
+                    requires_two_players=bool(item.get("requires_two_players")),
+                    requires_cutter=bool(item.get("requires_cutter")),
+                )
+            )
+
+        if run.get("postal_van_enabled"):
+            # Reserve against every sighting uid, not merely solver candidates:
+            # an unmatched or primary sighting must not make the synthetic uid
+            # collide when catalogue data is corrected later in the request.
+            used_uids = {str(sighting["uid"]) for sighting in sightings}
+            postal_uid_base = f"postal-van:{run_id}"
+            postal_uid = postal_uid_base
+            suffix = 2
+            while postal_uid in used_uids:
+                postal_uid = f"{postal_uid_base}:{suffix}"
+                suffix += 1
+            loot.append(
+                plans.Loot(
+                    uid=postal_uid,
+                    name="郵局車",
+                    price=int(run.get("postal_van_price") or 0),
+                    bag_pct=30.0,
+                    kind="postal_van",
+                    estimated=not bool(run.get("postal_van_price_confirmed")),
+                    # Kept explicit even though plans treats postal loot as
+                    # exempt: callers inspecting selected rows see its policy.
+                    requires_two_players=False,
+                    requires_cutter=False,
+                )
+            )
+
+        effective_primary = int(run.get("primary_price") or 0) * (
+            4 if run.get("primary_bonus_4x") else 1
+        )
+        return plans.PlanProblem(
+            run_id=run_id,
+            actual_players=run.get("players"),
+            effective_primary=effective_primary,
+            cutter_mode=run.get("cutter_mode"),
+            cutter_cost=int(run.get("cutter_cost") or 0),
+            loot=tuple(loot),
+        )
+
+    @app.get("/api/plans/{run_id}")
+    def get_plans(run_id: int, conn: sqlite3.Connection = Depends(get_conn)):
+        run = db.get_run(conn, run_id)
+        if run is None:
+            raise HTTPException(404, "run not found")
+        return plans.calculate_plan_set(
+            _plan_problem_for_run(conn, run),
+            timeout_seconds=optimizer_timeout_seconds,
+        )
+
     @app.get("/api/optimizer/{run_id}")
     def get_optimizer(
         run_id: int,
@@ -713,85 +790,32 @@ def create_app(
                     422,
                     "此歷史場次的人數不支援最佳化；請用 ?players=1..4 重算。",
                 )
-        sightings = db.list_sightings_by_run(conn, run_id)
-        candidates = []
-        excluded_cutter_items = []
-        for s in sightings:
-            if s["item_id"] is None:
-                continue  # 未比對到展品，沒有 bag_pct，無法參與最佳化
-            item = db.get_item(conn, s["item_id"])
-            if item is None or item["type"] != "secondary":
-                continue  # 主目標不參與最佳化
-            candidate = {
-                "uid": s["uid"],
-                "name": item["name"],
-                "price": s["price"],
-                "bag_pct": item["bag_pct"],
-                "is_requested": bool(s["is_requested"]),
-            }
-            # 未取得切割器時，一般 30% 物品無法帶走。紀錄本身仍保留在場次
-            # 與歷史統計，只從這次背包候選排除並回傳原因給 UI。
-            if run.get("cutter_mode") == "not_acquired" and abs(float(item["bag_pct"]) - 30.0) < 1e-9:
-                excluded_cutter_items.append(candidate)
-                continue
-            candidates.append(candidate)
-
-        if run.get("postal_van_enabled"):
-            # 郵局車是 synthetic candidate，但歷史匯入的 sighting uid 可能
-            # 剛好已用同一個字串。optimizer 會正確拒絕任何 duplicate uid，
-            # 因此 API 在建立 synthetic item 前先以同一個 str 正規化規則找出
-            # 穩定、不衝突的 suffix，而不是把可避免的資料撞擊送進 solver。
-            candidate_uids = {str(candidate["uid"]) for candidate in candidates}
-            postal_uid_base = f"postal-van:{run_id}"
-            postal_uid = postal_uid_base
-            suffix = 2
-            while postal_uid in candidate_uids:
-                postal_uid = f"{postal_uid_base}:{suffix}"
-                suffix += 1
-            candidates.append(
-                {
-                    "uid": postal_uid,
-                    "name": "郵局車",
-                    "price": int(run.get("postal_van_price") or 0),
-                    "bag_pct": 30.0,
-                    "is_requested": False,
-                    "special_kind": "postal_van",
-                    "estimated": not bool(run.get("postal_van_price_confirmed")),
-                }
-            )
-
-        result = optimizer.optimize(
-            candidates,
-            players=effective_players,
+        result = plans.calculate_plan(
+            _plan_problem_for_run(conn, run),
+            effective_players,
             timeout_seconds=optimizer_timeout_seconds,
         )
-        secondary_value = int(result["total_value"])
-        primary_value = int(run.get("primary_price") or 0) * (
-            4 if run.get("primary_bonus_4x") else 1
-        )
-        applied_cutter_cost = (
-            int(run.get("cutter_cost") or 0)
-            if run.get("cutter_mode") == "purchased"
-            else 0
-        )
-        gross_value = primary_value + secondary_value
-        net_value = gross_value - applied_cutter_cost
-        selected_has_estimate = any(
-            selected["item"].get("estimated") for selected in result["selected"]
-        )
+        excluded_cutter_items = [
+            entry["item"]
+            for entry in result["excluded_items"]
+            if "requires_cutter" in entry["reasons"]
+        ]
         result.update(
             {
-                "secondary_value": secondary_value,
-                "primary_value": primary_value,
-                "gross_value": gross_value,
-                "cutter_cost": applied_cutter_cost,
-                "net_value": net_value,
-                "per_player_value": net_value // effective_players,
-                "players": effective_players,
-                "has_estimates": selected_has_estimate,
-                "cutter_mode": run.get("cutter_mode"),
-                "cutter_pending": run.get("cutter_mode") is None,
+                # Legacy names remain aliases for integrations that still call
+                # this single-plan route.  ``per_player_value`` deliberately
+                # means the overall split, before the host-only cutter cost.
+                "secondary_value": result["secondary_total"],
+                "primary_value": result["effective_primary"],
+                "gross_value": result["team_total"],
+                "cutter_cost": result["cutter_host_cost"],
+                "per_player_value": result["overall_per_player"],
+                "approximate": result["solve_status"] == "approximate",
+                "note": result["solve_note"],
                 "excluded_cutter_items": excluded_cutter_items,
+                # Retain the oldest secondary-total spelling while clients move
+                # to ``secondary_total``.
+                "total_value": result["secondary_total"],
             }
         )
         return result

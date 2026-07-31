@@ -103,6 +103,7 @@
       const qs = players !== undefined && players !== null ? `?players=${encodeURIComponent(players)}` : "";
       return request("GET", `/api/optimizer/${runId}${qs}`);
     },
+    plans: (runId) => request("GET", `/api/plans/${runId}`),
 
     // export / import
     exportData: () => request("GET", "/api/export"),
