@@ -32,12 +32,12 @@
   - Commit：`feat(schema): add v9 item eligibility flags and 1-4 player support`（功能 commit 必須包含本項測試）。
   - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 3 次 finding 修正往復，第四輪 Review 通過。
 
-- [ ] **2. 限時精確最佳化器與近似 fallback**
+- [x] **2. 限時精確最佳化器與近似 fallback**
   - 依賴：1。
   - 範圍：實作先求精確解的背包／分配最佳化；timeout 必須可設定／注入，production 預設每套方案上限 1.0 秒；僅超時才退回近似解，並在結果與 UI 明確標示近似而非精確。
   - 驗收：小型可驗證案例回傳精確最優解；以注入的立即 timeout 測試 fallback，整個呼叫少於 2 秒並回傳可行近似解及標示；不會無限等待、靜默降級或把非 timeout 錯誤誤當 fallback；本項最佳化與 timeout 測試通過。
   - Commit：`feat(optimizer): add time-bounded exact solve with explicit fallback`（功能 commit 必須包含本項測試）。
-  - 實際模型紀錄：Plan = pending；Execute = pending；Review = pending；仲裁／finding 往復 = pending。
+  - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，依清單建立前的 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 3 次 finding 修正往復，第四輪 Review 通過。
 
 - [ ] **3. 1–4 人方案 API、收益公式、推薦與資格限制**
   - 依賴：1、2。

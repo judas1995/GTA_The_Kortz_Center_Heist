@@ -103,14 +103,14 @@ class SightingCreate(BaseModel):
     run_id: int
     item_id: Optional[int] = None
     raw_text: str = ""
-    price: int = 0
+    price: int = Field(default=0, ge=0)
     is_requested: bool = False
 
 
 class SightingUpdate(BaseModel):
     item_id: Optional[int] = None
     raw_text: Optional[str] = None
-    price: Optional[int] = None
+    price: Optional[int] = Field(default=None, ge=0)
     is_requested: Optional[bool] = None
     recorded_at: Optional[str] = None
     # 增補（共用輪換池與位置推定）：手動指派/對調位置。必須是這個 sighting
@@ -133,7 +133,7 @@ class SightingOcrIn(BaseModel):
     """OCR watcher 呼叫 /api/sightings/ocr 時的 body。"""
 
     raw_name: str
-    price: int = 0
+    price: int = Field(default=0, ge=0)
     is_requested: bool = False
     is_primary: bool = False
     # 增補（截圖佐證）：watcher 依 parser 回傳的 bbox 從原始裁切圖裁出這則

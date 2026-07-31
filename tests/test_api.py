@@ -1774,3 +1774,302 @@ def test_runs_js_normalizes_dom_before_sending_player_values():
         text=True,
     )
     assert completed.returncode == 0, completed.stderr or completed.stdout
+
+
+def test_optimizer_api_uses_injected_timeout_and_keeps_timeout_out_of_http_query(tmp_path, monkeypatch):
+    """timeout 是 app construction 的注入值，不是使用者可透過 query 改寫的 API。"""
+    from app import optimizer as optimizer_module
+
+    observed_timeouts = []
+    original_optimize = optimizer_module.optimize
+
+    def recording_optimize(sightings, players, *, timeout_seconds):
+        observed_timeouts.append(timeout_seconds)
+        return original_optimize(sightings, players, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr(optimizer_module, "optimize", recording_optimize)
+    app = create_app(base_dir=tmp_path, optimizer_timeout_seconds=0)
+    client = TestClient(app)
+    with client:
+        run = client.post("/api/runs", json={"players": 1}).json()
+        # 即使有人嘗試把 timeout 塞進 HTTP query，也只能使用 create_app 注入的值。
+        response = client.get(f"/api/optimizer/{run['id']}?timeout_seconds=999")
+
+    assert response.status_code == 200
+    assert observed_timeouts == [0]
+    assert response.json()["approximate"] is True
+    assert "精確計算逾時" in response.json()["note"]
+
+
+def test_optimizer_api_default_timeout_is_one_second_and_reports_exact_result(tmp_path, monkeypatch):
+    from app import optimizer as optimizer_module
+
+    observed_timeouts = []
+    original_optimize = optimizer_module.optimize
+
+    def recording_optimize(sightings, players, *, timeout_seconds):
+        observed_timeouts.append(timeout_seconds)
+        return original_optimize(sightings, players, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr(optimizer_module, "optimize", recording_optimize)
+    app = create_app(base_dir=tmp_path)
+    client = TestClient(app)
+    with client:
+        run = client.post("/api/runs", json={"players": 1}).json()
+        response = client.get(f"/api/optimizer/{run['id']}")
+
+    assert response.status_code == 200
+    assert observed_timeouts == [1.0]
+    assert response.json()["approximate"] is False
+    assert "精確" in response.json()["note"]
+
+
+def test_runs_js_optimizer_status_distinguishes_exact_and_timeout_fallback():
+    """Node DOM 回歸：使用同一張既有 optimizer 卡片，只改狀態文案。"""
+    import subprocess
+    import textwrap
+    from pathlib import Path
+
+    runs_js = Path(__file__).resolve().parents[1] / "app" / "static" / "js" / "runs.js"
+    script = textwrap.dedent(
+        r"""
+        const assert = require("assert");
+        const fs = require("fs");
+        const vm = require("vm");
+
+        class Element {
+          constructor(tag, attrs, children) {
+            this.tag = tag;
+            this.children = [];
+            this.listeners = {};
+            this.style = {};
+            this.className = "";
+            this.innerHTML = "";
+            this.textContent = "";
+            for (const [key, value] of Object.entries(attrs || {})) {
+              if (key === "class") this.className = value;
+              else this[key] = value;
+            }
+            for (const child of children || []) this.appendChild(child);
+          }
+          appendChild(child) { this.children.push(child); return child; }
+          addEventListener(type, listener) { (this.listeners[type] ||= []).push(listener); }
+        }
+
+        function el(tag, attrs, children) { return new Element(tag, attrs, children); }
+        function allText(node) {
+          if (typeof node === "string") return node;
+          if (!node || typeof node !== "object") return "";
+          return (node.textContent || "") + (node.children || []).map(allText).join("");
+        }
+
+        const queued = [];
+        const context = {
+          console,
+          document: { activeElement: null, getElementById: () => null },
+          setTimeout: (fn) => { queued.push(fn); return queued.length; },
+          clearTimeout: () => {},
+          App: {
+            ui: {
+              el,
+              debounce: (fn) => (...args) => fn(...args),
+              fmtMoney: String,
+              fmtNum: String,
+              toast: () => {},
+              confirmDialog: () => true,
+            },
+            state: { activeRun: null, on: () => {}, emit: () => {} },
+            api: {},
+          },
+        };
+        context.window = context;
+        vm.createContext(context);
+        vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), context);
+
+        function result(approximate, note) {
+          return {
+            approximate, note,
+            secondary_value: 0, primary_value: 0, cutter_cost: 0, net_value: 0,
+            per_player_value: 0, has_estimates: false, cutter_pending: false,
+            selected: [], skipped: [], requested_unfit: [], excluded_cutter_items: [],
+            capacity_used_per_bag: [0],
+          };
+        }
+
+        async function render(response) {
+          context.App.api.optimize = async () => response;
+          const card = context.App.runs.renderOptimizerWidget(1, 1);
+          while (queued.length) await queued.shift()();
+          return allText(card);
+        }
+
+        (async () => {
+          const exact = await render(result(false, "已證明為精確最優解。"));
+          assert(exact.includes("精確解"), exact);
+          assert(!exact.includes("精確計算逾時"), exact);
+
+          const approximate = await render(result(true, "精確計算逾時，已改用可行近似解。"));
+          assert(approximate.includes("近似解"), approximate);
+          assert(approximate.includes("精確計算逾時"), approximate);
+        })().catch((error) => {
+          console.error(error);
+          process.exitCode = 1;
+        });
+        """
+    )
+    completed = subprocess.run(
+        ["node", "-e", script, str(runs_js)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+
+
+def test_sighting_price_inputs_reject_negative_values_at_every_api_boundary(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        run = client.post("/api/runs", json={"players": 1}).json()
+
+        created = client.post(
+            "/api/sightings",
+            json={"run_id": run["id"], "raw_text": "合法", "price": 1},
+        ).json()
+
+        assert client.post(
+            "/api/sightings",
+            json={"run_id": run["id"], "raw_text": "負價", "price": -1},
+        ).status_code == 422
+        assert client.put(
+            f"/api/sightings/{created['uid']}", json={"price": -1}
+        ).status_code == 422
+        assert client.post(
+            "/api/sightings/ocr",
+            json={"raw_name": "負價 OCR", "price": -1, "is_requested": False, "is_primary": False},
+        ).status_code == 422
+
+
+def test_optimizer_requires_explicit_what_if_players_for_legacy_imported_run(tmp_path):
+    """匯入可保留舊的 5 人場次；最佳化不可偷偷改成 4 人或 1 人。"""
+    client = make_client(tmp_path)
+    payload = {
+        "schema_version": 5,
+        "runs": [{
+            "id": 5,
+            "uid": "legacy-five-player-run",
+            "started_at": "2026-07-05T10:00:00",
+            "ended_at": "2026-07-05T11:00:00",
+            "players": 5,
+            "sightings": [],
+        }],
+    }
+    with client:
+        assert client.post("/api/import", json=payload).status_code == 200
+        legacy = next(
+            run for run in client.get("/api/export").json()["runs"]
+            if run["uid"] == "legacy-five-player-run"
+        )
+
+        omitted = client.get(f"/api/optimizer/{legacy['id']}")
+        explicit = client.get(f"/api/optimizer/{legacy['id']}?players=1")
+        unchanged = client.get(f"/api/runs/{legacy['id']}")
+
+    assert omitted.status_code == 422
+    assert "players=1" in omitted.json()["detail"]
+    assert explicit.status_code == 200
+    assert explicit.json()["players"] == 1
+    assert unchanged.json()["players"] == 5
+
+
+def test_imported_negative_prices_remain_optimizer_compatible_for_exact_and_fallback(tmp_path):
+    """新寫入拒絕負價，但 ExportSighting 必須能保留舊資料並安全最佳化。"""
+    client = TestClient(create_app(base_dir=tmp_path))
+    payload = {
+        "schema_version": 5,
+        "runs": [{
+            "id": 1,
+            "uid": "legacy-negative-price-run",
+            "started_at": "2026-07-10T10:00:00",
+            "ended_at": "2026-07-10T11:00:00",
+            "players": 1,
+            "sightings": [
+                {
+                    "uid": "positive-legacy", "run_id": 1,
+                    "item_name": "匯入測試展品", "price": 100,
+                    "recorded_at": "2026-07-10T10:01:00",
+                },
+                {
+                    "uid": "negative-legacy", "run_id": 1,
+                    "item_name": "匯入測試展品", "price": -50,
+                    "recorded_at": "2026-07-10T10:02:00",
+                },
+            ],
+        }],
+    }
+    with client:
+        assert client.post(
+            "/api/items", json={"name": "匯入測試展品", "bag_pct": 20}
+        ).status_code == 201
+        assert client.post("/api/import", json=payload).status_code == 200
+        run = next(
+            value for value in client.get("/api/export").json()["runs"]
+            if value["uid"] == "legacy-negative-price-run"
+        )
+        exact = client.get(f"/api/optimizer/{run['id']}")
+
+    assert exact.status_code == 200
+    assert exact.json()["approximate"] is False
+    assert [row["item"]["uid"] for row in exact.json()["selected"]] == ["positive-legacy"]
+    assert [item["uid"] for item in exact.json()["skipped"]] == ["negative-legacy"]
+
+    fallback_client = TestClient(create_app(base_dir=tmp_path, optimizer_timeout_seconds=0))
+    with fallback_client:
+        fallback = fallback_client.get(f"/api/optimizer/{run['id']}")
+
+    assert fallback.status_code == 200
+    assert fallback.json()["approximate"] is True
+    assert [row["item"]["uid"] for row in fallback.json()["selected"]] == ["positive-legacy"]
+    assert [item["uid"] for item in fallback.json()["skipped"]] == ["negative-legacy"]
+
+
+def test_postal_van_uid_uses_deterministic_suffix_when_imported_sighting_uses_base(tmp_path):
+    """一個合法的歷史 sighting 也可能叫 postal-van:<run_id>，不可讓 API 500。"""
+    client = make_client(tmp_path)
+    payload = {
+        "schema_version": 5,
+        "runs": [{
+            "id": 1,
+            "uid": "postal-uid-collision-run",
+            "started_at": "2026-07-11T10:00:00",
+            "ended_at": "2026-07-11T11:00:00",
+            "players": 1,
+            "postal_van_enabled": True,
+            "postal_van_price": 25,
+            "postal_van_price_confirmed": True,
+            "sightings": [{
+                "uid": "postal-van:1", "run_id": 1,
+                "item_name": "撞名匯入展品", "price": 100,
+                "recorded_at": "2026-07-11T10:01:00",
+            }],
+        }],
+    }
+    with client:
+        assert client.post(
+            "/api/items", json={"name": "撞名匯入展品", "bag_pct": 50}
+        ).status_code == 201
+        assert client.post("/api/import", json=payload).status_code == 200
+        run = next(
+            value for value in client.get("/api/export").json()["runs"]
+            if value["uid"] == "postal-uid-collision-run"
+        )
+        first = client.get(f"/api/optimizer/{run['id']}")
+        second = client.get(f"/api/optimizer/{run['id']}")
+
+    assert run["id"] == 1
+    assert first.status_code == second.status_code == 200
+    first_selected = [(row["item"]["uid"], row["bag"]) for row in first.json()["selected"]]
+    second_selected = [(row["item"]["uid"], row["bag"]) for row in second.json()["selected"]]
+    assert first_selected == second_selected == [
+        ("postal-van:1", 0),
+        ("postal-van:1:2", 0),
+    ]

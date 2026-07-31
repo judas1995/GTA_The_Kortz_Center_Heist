@@ -1037,10 +1037,13 @@
       ]));
     }
 
-    // L4：背包最佳化本質上是近似解（NP-hard 裝箱問題的啟發式），一律標註
-    // 清楚，避免使用者誤以為是嚴格數學最優解。
+    // #2：精確搜尋正常完成時明示「精確解」；只有後端真的逾時並 fallback
+    // 時才稱為近似解，避免把已證明最優的答案錯標成啟發式結果。
+    const solveStatus = result.approximate
+      ? "⚠ 近似解：精確計算逾時。"
+      : "✓ 精確解：已證明最優。";
     box.appendChild(ui.el("div", { class: "text-dim", style: "font-size:11px; margin-top:2px;" }, [
-      "⚠ " + (result.note || "近似解，僅供參考。"),
+      solveStatus + (result.note ? " " + result.note : ""),
     ]));
 
     const bagsWrap = ui.el("div", { class: "optimizer-bags" });

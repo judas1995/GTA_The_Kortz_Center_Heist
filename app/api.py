@@ -88,7 +88,11 @@ class ConnectionManager:
             self.disconnect(ws)
 
 
-def create_app(base_dir: Optional[Path] = None) -> FastAPI:
+def create_app(
+    base_dir: Optional[Path] = None,
+    *,
+    optimizer_timeout_seconds: float = optimizer.DEFAULT_SOLVE_TIMEOUT_SECONDS,
+) -> FastAPI:
     db_path = config.get_db_path(base_dir)
     manager = ConnectionManager()
 
@@ -691,7 +695,24 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
         run = db.get_run(conn, run_id)
         if run is None:
             raise HTTPException(404, "run not found")
-        effective_players = int(players) if players is not None else run["players"]
+        if players is not None:
+            # Query 已由 pattern 限成 wire-format 1–4；這條路可拿來對舊場次
+            # 做 what-if，且不會寫回原本可能已超出新規則的 run.players。
+            effective_players = int(players)
+        else:
+            effective_players = run["players"]
+            # 舊匯入資料可合法保留 5/8 人的歷史值（不在這裡改寫），但新的
+            # 精確 optimizer 只定義 1–4 個背包。明確要求使用者選一個 what-if
+            # 人數，而不是偷偷 clamp 成不同的結果或讓 ValueError 變 500。
+            if (
+                isinstance(effective_players, bool)
+                or not isinstance(effective_players, int)
+                or not 1 <= effective_players <= 4
+            ):
+                raise HTTPException(
+                    422,
+                    "此歷史場次的人數不支援最佳化；請用 ?players=1..4 重算。",
+                )
         sightings = db.list_sightings_by_run(conn, run_id)
         candidates = []
         excluded_cutter_items = []
@@ -716,9 +737,20 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
             candidates.append(candidate)
 
         if run.get("postal_van_enabled"):
+            # 郵局車是 synthetic candidate，但歷史匯入的 sighting uid 可能
+            # 剛好已用同一個字串。optimizer 會正確拒絕任何 duplicate uid，
+            # 因此 API 在建立 synthetic item 前先以同一個 str 正規化規則找出
+            # 穩定、不衝突的 suffix，而不是把可避免的資料撞擊送進 solver。
+            candidate_uids = {str(candidate["uid"]) for candidate in candidates}
+            postal_uid_base = f"postal-van:{run_id}"
+            postal_uid = postal_uid_base
+            suffix = 2
+            while postal_uid in candidate_uids:
+                postal_uid = f"{postal_uid_base}:{suffix}"
+                suffix += 1
             candidates.append(
                 {
-                    "uid": f"postal-van:{run_id}",
+                    "uid": postal_uid,
                     "name": "郵局車",
                     "price": int(run.get("postal_van_price") or 0),
                     "bag_pct": 30.0,
@@ -728,7 +760,11 @@ def create_app(base_dir: Optional[Path] = None) -> FastAPI:
                 }
             )
 
-        result = optimizer.optimize(candidates, players=effective_players)
+        result = optimizer.optimize(
+            candidates,
+            players=effective_players,
+            timeout_seconds=optimizer_timeout_seconds,
+        )
         secondary_value = int(result["total_value"])
         primary_value = int(run.get("primary_price") or 0) * (
             4 if run.get("primary_bonus_4x") else 1
