@@ -243,7 +243,30 @@ def test_load_preset_item_eligibility_flags_default_independently(conn, tmp_path
     assert db.get_item_by_name(conn, "只帶切割器")["requires_cutter"] is True
 
 
-def test_reapply_preset_item_eligibility_flags_only_overwrites_explicit_keys(conn, tmp_path):
+def test_load_preset_legacy_item_flags_are_orred_into_candidate_locations(conn, tmp_path):
+    _write_preset(tmp_path, {
+        "locations": [
+            {"name": "A1", "floor": "B1F"},
+            {"name": "B1", "floor": "B1F", "requires_cutter": True},
+        ],
+        "items": [{
+            "name": "舊格式展品",
+            "locations": ["A1", "B1"],
+            "bag_pct": 10.0,
+            "requires_two_players": True,
+            "requires_cutter": True,
+        }],
+    })
+    config.load_preset(conn, tmp_path)
+    a1 = db.get_location_by_name(conn, "A1")
+    b1 = db.get_location_by_name(conn, "B1")
+    assert a1["requires_two_players"] is True
+    assert a1["requires_cutter"] is True
+    assert b1["requires_two_players"] is True
+    assert b1["requires_cutter"] is True
+
+
+def test_reapply_preset_ignores_deprecated_item_eligibility_flags(conn, tmp_path):
     db.create_item(
         conn,
         name="既有展品",
@@ -258,17 +281,20 @@ def test_reapply_preset_item_eligibility_flags_only_overwrites_explicit_keys(con
     assert existing["requires_two_players"] is True
     assert existing["requires_cutter"] is True
 
-    # 每一欄獨立覆寫，另一欄沒有 key 時不得被預設 false 蓋掉。
+    # 舊 preset 欄位不得再修改既有 item master；同時回報棄用欄位。
     _write_preset(tmp_path, {
         "locations": [],
         "items": [{"name": "既有展品", "requires_two_players": False}],
     })
-    config.reapply_preset(conn, tmp_path)
+    result = config.reapply_preset(conn, tmp_path)
     existing = db.get_item_by_name(conn, "既有展品")
-    assert existing["requires_two_players"] is False
+    assert existing["requires_two_players"] is True
     assert existing["requires_cutter"] is True
+    assert result["deprecated_item_flag_count"] == 1
+    assert result["deprecated_item_flags_ignored"] == 1
+    assert result["warnings"][0]["code"] == "deprecated_item_eligibility_flags"
 
-    # 新 item 缺少的 key 則各自視為 false。
+    # reapply 對新 item 也忽略舊欄位；只有空 DB 初次 load 才做 legacy OR。
     _write_preset(tmp_path, {
         "locations": [],
         "items": [
@@ -279,7 +305,26 @@ def test_reapply_preset_item_eligibility_flags_only_overwrites_explicit_keys(con
     config.reapply_preset(conn, tmp_path)
     existing = db.get_item_by_name(conn, "既有展品")
     created = db.get_item_by_name(conn, "新展品")
-    assert existing["requires_two_players"] is False
-    assert existing["requires_cutter"] is False
+    assert existing["requires_two_players"] is True
+    assert existing["requires_cutter"] is True
     assert created["requires_two_players"] is False
-    assert created["requires_cutter"] is True
+    assert created["requires_cutter"] is False
+
+
+def test_reapply_legacy_item_flags_do_not_update_existing_candidate_locations(conn, tmp_path):
+    a1 = db.create_location(conn, name="A1", floor="B1F")
+    item = db.create_item(conn, name="既有池展品", location_ids=[a1["id"]], bag_pct=10.0,
+                          requires_two_players=False, requires_cutter=False)
+    _write_preset(tmp_path, {
+        "locations": [{"name": "A1", "floor": "B1F"}],
+        "items": [{"name": "既有池展品", "locations": ["A1"],
+                   "requires_two_players": True, "requires_cutter": True}],
+    })
+    result = config.reapply_preset(conn, tmp_path)
+    updated_item = db.get_item(conn, item["id"])
+    updated_location = db.get_location(conn, a1["id"])
+    assert updated_item["requires_two_players"] is False
+    assert updated_item["requires_cutter"] is False
+    assert updated_location["requires_two_players"] is False
+    assert updated_location["requires_cutter"] is False
+    assert result["deprecated_item_flag_count"] == 2

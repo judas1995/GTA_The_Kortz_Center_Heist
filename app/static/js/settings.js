@@ -221,9 +221,11 @@
         if (!ui.confirmDialog("重新套用 preset.json：會更新同名點位/展品的欄位（例如占比修正），新增 preset 裡有但本機沒有的項目；不會刪除你自己建立的點位/展品，也不會動場次紀錄。確定要套用嗎？")) return;
         try {
           const result = await App.api.reapplyPreset();
+          const deprecatedFlags = Number(result.deprecated_item_flag_count || 0);
           ui.toast(
             `已套用 preset：點位新增 ${result.locations_created}／更新 ${result.locations_updated}，` +
-            `展品新增 ${result.items_created}／更新 ${result.items_updated}`,
+            `展品新增 ${result.items_created}／更新 ${result.items_updated}` +
+            (deprecatedFlags ? `；已忽略舊版展品資格欄位 ${deprecatedFlags} 個（已轉套用到點位）` : ""),
             "success"
           );
           if (App.state) {

@@ -11,6 +11,24 @@
   let itemsEpoch = 0;
   const pendingItemEdits = new Map();
   const pendingCatalogDirtyIds = new Set();
+  // 點位資格同樣會被地圖與統計頁同時編輯。採用與 item catalog 相同的
+  // single-flight + epoch 規則，避免較早的 locations GET 蓋掉剛存好的門鎖
+  // ／切割器設定，並讓跨入口控制項可共用 pending lock。
+  let locationsRefreshPromise = null;
+  let locationsRefreshDirty = false;
+  let locationsEpoch = 0;
+  const pendingLocationEdits = new Map();
+  const pendingLocationCatalogDirtyIds = new Set();
+  let activeRunRefreshPromise = null;
+  let activeRunRefreshDirty = false;
+  let activeRunEpoch = 0;
+
+  function publishActiveRun(nextRun) {
+    activeRunEpoch += 1;
+    state.activeRun = nextRun;
+    emit("activeRun", state.activeRun);
+    return state.activeRun;
+  }
 
   function on(event, fn) {
     (listeners[event] = listeners[event] || []).push(fn);
@@ -27,6 +45,37 @@
 
   function hasPendingItemEdit(itemId) {
     return (pendingItemEdits.get(itemId) || 0) > 0;
+  }
+
+  function hasPendingLocationEdit(locationId) {
+    return (pendingLocationEdits.get(locationId) || 0) > 0;
+  }
+
+  function reconcileLocationsInPlace(nextLocations, respectPending) {
+    const currentById = new Map(state.locations.map((location) => [location.id, location]));
+    const nextIds = new Set();
+    const reconciled = (nextLocations || []).map((incoming) => {
+      nextIds.add(incoming.id);
+      const current = currentById.get(incoming.id);
+      if (respectPending && current && hasPendingLocationEdit(incoming.id)) {
+        pendingLocationCatalogDirtyIds.add(incoming.id);
+        return current;
+      }
+      if (!current) return incoming;
+      Object.keys(current).forEach((key) => {
+        if (!Object.prototype.hasOwnProperty.call(incoming, key)) delete current[key];
+      });
+      Object.assign(current, incoming);
+      return current;
+    });
+    state.locations.forEach((current) => {
+      if (!nextIds.has(current.id) && respectPending && hasPendingLocationEdit(current.id)) {
+        pendingLocationCatalogDirtyIds.add(current.id);
+        reconciled.push(current);
+      }
+    });
+    state.locations.splice(0, state.locations.length, ...reconciled);
+    return state.locations;
   }
 
   function reconcileItemsInPlace(nextItems, respectPending) {
@@ -71,6 +120,13 @@
     on,
     emit,
 
+    // All callers that replace the active-run snapshot go through this small
+    // generation counter.  A refresh already in flight can then detect that
+    // a WS/local update won the race and retry instead of restoring stale data.
+    setActiveRun(nextRun) {
+      return publishActiveRun(nextRun);
+    },
+
     // 增補（共用輪換池）：一個展品可以同時屬於多個點位的輪換池
     // （item.location_ids 是陣列），取代原本「隸屬單一點位」的
     // item.location_id ===比較——共用池的展品會同時出現在每個成員點位的
@@ -80,6 +136,22 @@
     },
     locationById(id) {
       return state.locations.find((l) => l.id === id) || null;
+    },
+    upsertLocation(incoming) {
+      const current = state.locationById(incoming.id);
+      const location = current ? Object.assign(current, incoming) : incoming;
+      if (!current) state.locations.push(location);
+      locationsEpoch += 1;
+      emit("locations", state.locations);
+      return location;
+    },
+    removeLocation(locationId) {
+      const index = state.locations.findIndex((location) => location.id === locationId);
+      if (index < 0) return null;
+      const removed = state.locations.splice(index, 1)[0];
+      locationsEpoch += 1;
+      emit("locations", state.locations);
+      return removed;
     },
     itemById(id) {
       return state.items.find((it) => it.id === id) || null;
@@ -122,10 +194,58 @@
       }
     },
 
+    locationIsPending(locationId) {
+      return hasPendingLocationEdit(locationId);
+    },
+    setLocationPending(locationId, pending) {
+      const count = pendingLocationEdits.get(locationId) || 0;
+      const wasPending = count > 0;
+      if (pending) pendingLocationEdits.set(locationId, count + 1);
+      else if (count <= 1) pendingLocationEdits.delete(locationId);
+      else pendingLocationEdits.set(locationId, count - 1);
+      const isPending = hasPendingLocationEdit(locationId);
+      if (wasPending !== isPending) emit("locationPending", { locationId, pending: isPending });
+      if (wasPending && !isPending && pendingLocationCatalogDirtyIds.delete(locationId)) {
+        state.refreshLocations().catch((e) => {
+          console.error("[state] pending 點位解鎖後重新整理失敗", e);
+        });
+      }
+    },
+
     async refreshLocations() {
-      state.locations = await App.api.listLocations();
-      emit("locations", state.locations);
-      return state.locations;
+      if (locationsRefreshPromise) {
+        locationsRefreshDirty = true;
+        return locationsRefreshPromise;
+      }
+      let resolveOwner;
+      let rejectOwner;
+      const owner = new Promise((resolve, reject) => {
+        resolveOwner = resolve;
+        rejectOwner = reject;
+      });
+      locationsRefreshPromise = owner;
+      (async () => {
+        try {
+          do {
+            locationsRefreshDirty = false;
+            const epochAtStart = locationsEpoch;
+            const incoming = await App.api.listLocations();
+            if (epochAtStart !== locationsEpoch) {
+              locationsRefreshDirty = true;
+              continue;
+            }
+            reconcileLocationsInPlace(incoming, true);
+            locationsEpoch += 1;
+            emit("locations", state.locations);
+          } while (locationsRefreshDirty);
+          if (locationsRefreshPromise === owner) locationsRefreshPromise = null;
+          resolveOwner(state.locations);
+        } catch (e) {
+          if (locationsRefreshPromise === owner) locationsRefreshPromise = null;
+          rejectOwner(e);
+        }
+      })();
+      return owner;
     },
     async refreshItems() {
       // catalog burst 共用一條 single-flight；新要求只把 dirty 打開，現有工作
@@ -170,10 +290,41 @@
       return owner;
     },
     async refreshActiveRun() {
-      const stub = await App.api.getActiveRun();
-      state.activeRun = stub ? await App.api.getRun(stub.id) : null;
-      emit("activeRun", state.activeRun);
-      return state.activeRun;
+      if (activeRunRefreshPromise) {
+        activeRunRefreshDirty = true;
+        return activeRunRefreshPromise;
+      }
+      let resolveOwner;
+      let rejectOwner;
+      const owner = new Promise((resolve, reject) => {
+        resolveOwner = resolve;
+        rejectOwner = reject;
+      });
+      activeRunRefreshPromise = owner;
+      (async () => {
+        try {
+          let refreshed = state.activeRun;
+          do {
+            activeRunRefreshDirty = false;
+            const epochAtStart = activeRunEpoch;
+            const stub = await App.api.getActiveRun();
+            const detail = stub ? await App.api.getRun(stub.id) : null;
+            if (epochAtStart !== activeRunEpoch) {
+              // A WS sighting or local PUT landed while the GET was in flight.
+              // Fetch again so that the final snapshot is newer than both.
+              activeRunRefreshDirty = true;
+              continue;
+            }
+            refreshed = publishActiveRun(detail);
+          } while (activeRunRefreshDirty);
+          if (activeRunRefreshPromise === owner) activeRunRefreshPromise = null;
+          resolveOwner(refreshed);
+        } catch (e) {
+          if (activeRunRefreshPromise === owner) activeRunRefreshPromise = null;
+          rejectOwner(e);
+        }
+      })();
+      return owner;
     },
     async refreshSettings() {
       state.settings = await App.api.getSettings();
@@ -189,6 +340,7 @@
 
   on("ws:sighting", (data) => {
     if (!state.activeRun || data.run_id !== state.activeRun.id) return;
+    activeRunEpoch += 1;
     const list = state.activeRun.sightings || (state.activeRun.sightings = []);
     const idx = list.findIndex((s) => s.uid === data.uid);
     if (idx >= 0) list[idx] = data; else list.push(data);
@@ -234,19 +386,25 @@
       } else if (
         item.name !== s.item_name
         || item.bag_pct !== s.item_bag_pct
-        || !!item.requires_two_players !== s.item_requires_two_players
-        || !!item.requires_cutter !== s.item_requires_cutter
         || JSON.stringify((item.location_ids || []).slice().sort()) !== JSON.stringify((s.candidate_location_ids || []).slice().sort())
       ) {
         s.item_name = item.name;
         s.item_bag_pct = item.bag_pct;
-        s.item_requires_two_players = !!item.requires_two_players;
-        s.item_requires_cutter = !!item.requires_cutter;
         s.candidate_location_ids = (item.location_ids || []).slice();
         changed = true;
       }
     });
-    if (changed) emit("activeRun", state.activeRun);
+    if (changed) {
+      emit("activeRun", state.activeRun);
+      // Effective eligibility is location-derived on the server.  Refresh the
+      // run view after a pool/item deletion so active rows do not retain the
+      // old item-level flags while another tab edits the catalogue.
+      if (typeof state.refreshActiveRun === "function"
+        && App.api && typeof App.api.getActiveRun === "function"
+        && typeof App.api.getRun === "function") {
+        state.refreshActiveRun().catch((e) => console.error("[state] active run refresh after item catalog change failed", e));
+      }
+    }
   });
 
   on("ws:primary", (data) => {
@@ -266,7 +424,7 @@
   // map.js/runs.js/stats.js 監聽的 "locations"/"items" 事件自然把畫面
   // 同步過去（不需要整頁重整）。
   on("ws:catalog", () => {
-    Promise.all([state.refreshLocations(), state.refreshItems()]).catch((e) => {
+    Promise.all([state.refreshLocations(), state.refreshItems(), state.refreshActiveRun()]).catch((e) => {
       console.error("[state] catalog 事件重新整理失敗", e);
     });
   });

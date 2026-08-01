@@ -9,9 +9,9 @@
 
   let editMode = false;
   let dragState = null; // {locId, moved, startX, startY}
-  // 同一個展品可出現在多個共用輪換池列；以 id 登記旗標控制項，PUT 成功後
-  // 可同步所有可見列，而不用重繪整個側欄。
-  const itemFlagEditors = new Map();
+  // 一個點位可能同時在地圖側欄與金庫側欄可見。以 id 登記資格控制項，讓
+  // catalog 更新或另一個入口的儲存回應都能同步既有 DOM，而不打斷輸入焦點。
+  const locationFlagEditors = new Map();
 
   function init() {
     document.querySelectorAll(".floor-btn").forEach((btn) => {
@@ -37,13 +37,16 @@
     document.getElementById("sidebar-close").addEventListener("click", closeSidebar);
     document.getElementById("sidebar-overlay").addEventListener("click", closeSidebar);
 
-    state.on("locations", renderMarkers);
+    state.on("locations", () => {
+      renderMarkers();
+      syncLocationFlagEditors();
+    });
     state.on("items", () => {
       renderMarkers();
-      syncItemFlagEditors();
+      syncItemRowsFromCatalog();
     });
-    state.on("itemPending", ({ itemId, pending }) => {
-      setItemFlagEditorsPending(itemId, pending);
+    state.on("locationPending", ({ locationId, pending }) => {
+      setLocationFlagEditorsPending(locationId, pending);
     });
     state.on("activeRun", renderMarkers);
 
@@ -56,6 +59,13 @@
     document.getElementById("map-image").src = MAP_IMAGES[floor];
     closePopover();
     renderMarkers();
+  }
+
+  function syncItemRowsFromCatalog() {
+    const liveIds = new Set(state.items.map((item) => item.id));
+    document.querySelectorAll(".item-row[data-item-id]").forEach((row) => {
+      if (!liveIds.has(Number(row.dataset.itemId))) row.remove();
+    });
   }
 
   function matchedSightingsFor(locationId) {
@@ -274,123 +284,43 @@
       .map((cb) => parseInt(cb.dataset.locId, 10));
   }
 
-  function registerItemFlagEditor(itemId, controller) {
-    const editors = itemFlagEditors.get(itemId) || new Set();
+  function registerLocationFlagEditor(locationId, controller) {
+    const editors = locationFlagEditors.get(locationId) || new Set();
     editors.add(controller);
-    itemFlagEditors.set(itemId, editors);
-    controller.setPending(state.itemIsPending(itemId));
+    locationFlagEditors.set(locationId, editors);
+    controller.setPending(state.locationIsPending(locationId));
     return () => {
       editors.delete(controller);
       // 側欄重建會先 clear registry，再為同 id 建立一個全新的 Set。舊列的
       // 非同步操作稍後 settle 時只能清自己的舊 Set，不可誤刪新側欄的 registry。
-      if (!editors.size && itemFlagEditors.get(itemId) === editors) itemFlagEditors.delete(itemId);
+      if (!editors.size && locationFlagEditors.get(locationId) === editors) locationFlagEditors.delete(locationId);
     };
   }
 
-  function syncItemFlagEditors() {
-    itemFlagEditors.forEach((editors, itemId) => {
-      const item = state.itemById(itemId);
-      editors.forEach((controller) => controller.sync(item));
+  function syncLocationFlagEditors() {
+    locationFlagEditors.forEach((editors, locationId) => {
+      const location = state.locationById(locationId);
+      editors.forEach((controller) => controller.sync(location));
     });
   }
 
-  function setItemFlagEditorsPending(itemId, pending) {
-    const editors = itemFlagEditors.get(itemId);
+  function setLocationFlagEditorsPending(locationId, pending) {
+    const editors = locationFlagEditors.get(locationId);
     if (!editors) return;
-    const item = state.itemById(itemId);
+    const location = state.locationById(locationId);
     editors.forEach((controller) => {
       controller.setPending(pending);
-      if (!pending && item) controller.sync(item);
+      if (!pending && location) controller.sync(location);
     });
   }
 
-  function clearItemFlagEditors() {
-    itemFlagEditors.clear();
-  }
-
-  function itemRequirementInputs(initial) {
-    const twoPlayers = ui.el("input", { type: "checkbox", "aria-label": "雙人才能搶" });
-    const cutter = ui.el("input", { type: "checkbox", "aria-label": "需要切割器" });
-    twoPlayers.checked = !!(initial && initial.requires_two_players);
-    cutter.checked = !!(initial && initial.requires_cutter);
-    return {
-      twoPlayers,
-      cutter,
-      el: ui.el("div", { class: "item-requirements", role: "group", "aria-label": "展品資格" }, [
-        ui.el("label", { class: "item-requirement" }, [twoPlayers, "雙人才能搶"]),
-        ui.el("label", { class: "item-requirement" }, [cutter, "需要切割器"]),
-      ]),
-    };
-  }
-
-  // 兩個資格旗標是同一個原子欄位組：任一 checkbox 變動都送出兩個值，避免
-  // 部分 PUT、同列連點或舊 catalog 快照讓兩欄落在不同版本。
-  function itemRequirementEditor(item, onMissing) {
-    const inputs = itemRequirementInputs(item);
-    let saving = false;
-
-    function setFlags(source) {
-      inputs.twoPlayers.checked = !!source.requires_two_players;
-      inputs.cutter.checked = !!source.requires_cutter;
-    }
-    function setPending(value) {
-      inputs.twoPlayers.disabled = value;
-      inputs.cutter.disabled = value;
-    }
-    async function save() {
-      if (saving || state.itemIsPending(item.id)) {
-        setFlags(item);
-        return;
-      }
-      const previous = {
-        requires_two_players: !!item.requires_two_players,
-        requires_cutter: !!item.requires_cutter,
-      };
-      const fields = {
-        requires_two_players: !!inputs.twoPlayers.checked,
-        requires_cutter: !!inputs.cutter.checked,
-      };
-      if (fields.requires_two_players === previous.requires_two_players
-        && fields.requires_cutter === previous.requires_cutter) {
-        setFlags(previous);
-        return;
-      }
-      saving = true;
-      state.setItemPending(item.id, true);
-      try {
-        const updated = await App.api.updateItem(item.id, fields);
-        // upsertItem 會以同一個 object 寫回 state.items 並通知其他共用池列；
-        // 自己因 pending 暫不吃 catalog，同步以此 server response 為準。
-        const current = state.upsertItem(updated);
-        setFlags(current);
-      } catch (e) {
-        // 兩欄一起還原，不能留下「一個是新值、一個是舊值」的半成功畫面。
-        setFlags(previous);
-        ui.toast("更新展品資格失敗：" + e.message, "error");
-      } finally {
-        saving = false;
-        state.setItemPending(item.id, false);
-      }
-    }
-    inputs.twoPlayers.addEventListener("change", save);
-    inputs.cutter.addEventListener("change", save);
-    return {
-      el: inputs.el,
-      sync(source) {
-        if (!source) {
-          if (onMissing) onMissing();
-          return;
-        }
-        if (!state.itemIsPending(item.id)) setFlags(source);
-      },
-      setPending,
-    };
+  function clearLocationFlagEditors() {
+    locationFlagEditors.clear();
   }
 
   function itemRow(item, opts) {
     opts = opts || {};
     let row; // 下面組好後賦值，事件處理常式透過閉包引用（使用者互動時一定已賦值）
-    let unregisterRequirementEditor = () => {};
 
     const nameInput = ui.el("input", { type: "text", value: item.name });
     const bagInput = ui.el("input", { type: "number", step: "0.1", value: item.bag_pct });
@@ -432,7 +362,6 @@
             if (opts.currentLocationId != null && !ids.includes(opts.currentLocationId)) {
               // 這個展品已經從「目前這個側欄所屬的點位」的輪換池移除了，
               // 這一列不再屬於這份清單，就地移除（不影響其他列）。
-              unregisterRequirementEditor();
               row.remove();
               const locName = (state.locationById(opts.currentLocationId) || {}).name || "";
               ui.toast(`「${item.name}」已從「${locName}」的輪換池移除`, "success");
@@ -448,15 +377,6 @@
       children.push(locList);
     }
 
-    const requirements = itemRequirementEditor(item, () => {
-      // 同一展品可能因共用輪換池同時出現在多列。catalog/local delete 的
-      // items event 會讓每個 controller 收到 null；各列自行解註冊並移除，
-      // 不可只刪除使用者點擊的那一列。
-      unregisterRequirementEditor();
-      if (row) row.remove();
-    });
-    children.push(requirements.el);
-
     children.push(ui.el("button", {
       class: "btn-icon", title: "刪除展品",
       onclick: async () => {
@@ -466,27 +386,27 @@
           // removeItem 同時推進 item epoch，讓刪除前已飛出的 catalog GET
           // 不可能在稍後回來時把這筆展品復活。
           state.removeItem(item.id);
-          unregisterRequirementEditor();
-          row.remove();
+          // A shared-pool item is rendered once under every candidate point.
+          // Remove every live row for the id, not only the row whose button was
+          // clicked, so a local delete cannot leave an operation-ready ghost.
+          document.querySelectorAll(`.item-row[data-item-id="${item.id}"]`)
+            .forEach((candidate) => candidate.remove());
           ui.toast("已刪除展品：" + item.name, "success");
         } catch (e) {
           ui.toast("刪除失敗：" + e.message, "error");
         }
       },
     }, ["🗑"]));
-    row = ui.el("div", { class: "item-row" }, children);
-    unregisterRequirementEditor = registerItemFlagEditor(item.id, requirements);
+    row = ui.el("div", { class: "item-row", "data-item-id": String(item.id) }, children);
     return row;
   }
 
   function addItemForm(opts) {
     const nameInput = ui.el("input", { type: "text", placeholder: "新展品名稱" });
     const bagInput = ui.el("input", { type: "number", step: "0.1", value: "0", placeholder: "占比%" });
-    const requirements = itemRequirementInputs();
     let submitting = false;
     const children = [nameInput];
     if (opts.showBagPct !== false) children.push(bagInput);
-    children.push(requirements.el);
     const addBtn = ui.el("button", {
       class: "btn btn-primary",
       onclick: async () => {
@@ -500,14 +420,10 @@
           location_ids: opts.locationId !== undefined && opts.locationId !== null ? [opts.locationId] : [],
           bag_pct: opts.showBagPct !== false ? (parseFloat(bagInput.value) || 0) : 0,
           type: opts.type || "secondary",
-          requires_two_players: !!requirements.twoPlayers.checked,
-          requires_cutter: !!requirements.cutter.checked,
         };
         submitting = true;
         nameInput.disabled = true;
         bagInput.disabled = true;
-        requirements.twoPlayers.disabled = true;
-        requirements.cutter.disabled = true;
         addBtn.disabled = true;
         try {
           const created = await App.api.createItem(draft);
@@ -516,8 +432,6 @@
           if (opts.onAdded) opts.onAdded(current);
           nameInput.value = "";
           bagInput.value = "0";
-          requirements.twoPlayers.checked = false;
-          requirements.cutter.checked = false;
           ui.toast("已新增展品：" + name, "success");
         } catch (e) {
           if (e.status === 409) ui.toast(`名稱「${name}」已經被使用`, "error");
@@ -526,14 +440,93 @@
           submitting = false;
           nameInput.disabled = false;
           bagInput.disabled = false;
-          requirements.twoPlayers.disabled = false;
-          requirements.cutter.disabled = false;
           addBtn.disabled = false;
         }
       },
     }, ["新增"]);
     children.push(addBtn);
     return ui.el("div", { class: "item-row" }, children);
+  }
+
+  // v10：門鎖／展櫃資格是點位資料。這個控制項放在點位側欄，讓同一輪換池
+  // 的每件展品自然共用正確規則；不再在個別展品列上放會互相矛盾的 checkbox。
+  function locationRequirementEditor(location) {
+    const twoPlayers = ui.el("input", { type: "checkbox", "aria-label": "此點位雙人才能搶" });
+    const cutter = ui.el("input", { type: "checkbox", "aria-label": "此點位需要切割器" });
+    twoPlayers.checked = !!location.requires_two_players;
+    cutter.checked = !!location.requires_cutter;
+    let saving = false;
+
+    function sync(source) {
+      if (!source || state.locationIsPending(location.id)) return;
+      twoPlayers.checked = !!source.requires_two_players;
+      cutter.checked = !!source.requires_cutter;
+    }
+    function setPending(value) {
+      twoPlayers.disabled = value;
+      cutter.disabled = value;
+    }
+    async function save() {
+      if (saving || state.locationIsPending(location.id)) {
+        if (!saving) sync(location);
+        return;
+      }
+      const previous = {
+        requires_two_players: !!location.requires_two_players,
+        requires_cutter: !!location.requires_cutter,
+      };
+      const fields = {
+        requires_two_players: !!twoPlayers.checked,
+        requires_cutter: !!cutter.checked,
+      };
+      if (fields.requires_two_players === previous.requires_two_players
+        && fields.requires_cutter === previous.requires_cutter) return;
+      saving = true;
+      state.setLocationPending(location.id, true);
+      try {
+        // The PUT is the persistence boundary.  A follow-up active-run refresh
+        // is best effort: it can fail independently (for example while the
+        // OCR process is restarting) and must not roll back a change already
+        // accepted by the server.
+        let updated;
+        try {
+          updated = await App.api.updateLocation(location.id, fields);
+          const current = state.upsertLocation(updated);
+          twoPlayers.checked = !!current.requires_two_players;
+          cutter.checked = !!current.requires_cutter;
+        } catch (e) {
+          sync(previous);
+          ui.toast("更新點位資格失敗：" + e.message, "error");
+          return;
+        }
+        try {
+          // The browser that initiated the change may receive its WS catalog
+          // echo later. Refresh now so plans and active sighting badges update
+          // immediately even if the socket is temporarily reconnecting.
+          await state.refreshActiveRun();
+        } catch (e) {
+          console.warn("[map] active run refresh after location update failed", e);
+          ui.toast("點位已更新，但進行中場次同步失敗：" + e.message, "warning");
+        }
+      } catch (e) {
+        // Keep the outer guard for unexpected errors in the save callback;
+        // persistence failures are handled above so they can rollback only
+        // the draft while refresh failures retain server truth.
+        sync(previous);
+        ui.toast("更新點位資格失敗：" + e.message, "error");
+      } finally {
+        saving = false;
+        state.setLocationPending(location.id, false);
+      }
+    }
+    twoPlayers.addEventListener("change", save);
+    cutter.addEventListener("change", save);
+    const controller = { sync, setPending };
+    registerLocationFlagEditor(location.id, controller);
+    return ui.el("div", { class: "item-requirements", role: "group", "aria-label": "點位取得資格" }, [
+      ui.el("label", { class: "item-requirement" }, [twoPlayers, "雙人才能搶"]),
+      ui.el("label", { class: "item-requirement" }, [cutter, "需要切割器"]),
+    ]);
   }
 
   function openLocationSidebar(locationId) {
@@ -546,7 +539,7 @@
   function renderLocationSidebarBody(locationId) {
     const loc = state.locationById(locationId);
     const body = document.getElementById("sidebar-body");
-    clearItemFlagEditors();
+    clearLocationFlagEditors();
     body.innerHTML = "";
     if (!loc) { closeSidebar(); return; }
 
@@ -575,6 +568,13 @@
     ]));
     body.appendChild(ui.el("div", { class: "field-group" }, [
       ui.el("label", {}, ["樓層"]), floorSelect,
+    ]));
+    body.appendChild(ui.el("div", { class: "field-group" }, [
+      ui.el("label", {}, ["此展品位置的取得資格"]),
+      locationRequirementEditor(loc),
+      ui.el("div", { class: "text-dim", style: "font-size:11px;" }, [
+        "規則跟著點位；同一輪換池內的展品都套用這裡的設定。",
+      ]),
     ]));
     body.appendChild(ui.el("button", {
       class: "btn btn-danger",
@@ -669,7 +669,7 @@
         }
       },
     }, ["🗑"]);
-    const header = ui.el("div", { class: "item-row" }, [nameInput, delBtn]);
+    const header = ui.el("div", { class: "item-row" }, [nameInput, locationRequirementEditor(loc), delBtn]);
 
     const itemsBox = ui.el("div", { style: "margin-left:12px; margin-bottom:10px;" });
     state.itemsByLocation(loc.id).forEach((it) => {
@@ -685,7 +685,7 @@
 
   function renderVaultSidebarBody() {
     const body = document.getElementById("sidebar-body");
-    clearItemFlagEditors();
+    clearLocationFlagEditors();
     body.innerHTML = "";
 
     body.appendChild(ui.el("div", { class: "section-title" }, ["金庫點位"]));

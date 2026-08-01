@@ -43,6 +43,9 @@
     state.on("items", () => {
       if (refs && refs.planComparisonWidget) refs.planComparisonWidget.recalculate();
     });
+    state.on("locations", () => {
+      if (refs && refs.planComparisonWidget) refs.planComparisonWidget.recalculate();
+    });
   }
 
   function render() {
@@ -100,8 +103,11 @@
       // 前端只改單一欄位後留下其他衍生值過期。
       const updated = await App.api.updateRun(current.id, fields);
       if (!state.activeRun || state.activeRun.id !== current.id) return updated;
-      state.activeRun = updated;
-      state.emit("activeRun", state.activeRun);
+      if (typeof state.setActiveRun === "function") state.setActiveRun(updated);
+      else {
+        state.activeRun = updated;
+        state.emit("activeRun", state.activeRun);
+      }
       return updated;
     } catch (e) {
       ui.toast("儲存失敗：" + e.message, "error");
@@ -479,7 +485,9 @@
   function sightingSignature(s) {
     return [
       s.price, s.item_id, s.item_name, s.raw_text, s.item_bag_pct,
-      s.item_requires_two_players, s.item_requires_cutter,
+      s.eligibility_requires_two_players, s.eligibility_requires_cutter,
+      s.location_requires_two_players, s.location_requires_cutter,
+      s.eligibility_source, s.location_eligibility_unresolved,
       s.is_requested, s.recorded_at, s.has_shot, s.source,
       s.location_id, s.location_name, s.location_floor,
       s.location_presumed, s.location_source, s.location_conflict,
@@ -684,33 +692,120 @@
     return nonEmptySightingText(s.item_name) || nonEmptySightingText(s.raw_text);
   }
 
-  // 展品資格是 item master 的即時資料。active run 已由 state.js 同步；歷史
-  // 展開明細沒有常駐 WS payload，這裡建立一個短命 view，讓它也能立刻依主檔
-  // 排序／顯示。這個函式絕不改動 API 回傳的 sighting 或原本的陣列。
+  function hasOwn(object, key) {
+    return Object.prototype.hasOwnProperty.call(object || {}, key);
+  }
+
+  function currentLocationEligibility(s) {
+    const getLocation = typeof state.locationById === "function"
+      ? (id) => state.locationById(id)
+      : (id) => (state.locations || []).find((location) => location.id === id) || null;
+    const resolve = (locations, source) => {
+      if (!locations.length) return null;
+      const consensus = (field) => {
+        const first = !!locations[0][field];
+        return locations.every((location) => !!location[field] === first) ? first : null;
+      };
+      const requiresTwoPlayers = consensus("requires_two_players");
+      const requiresCutter = consensus("requires_cutter");
+      const unresolved = requiresTwoPlayers === null || requiresCutter === null;
+      return {
+        ...s,
+        eligibility_requires_two_players: requiresTwoPlayers,
+        eligibility_requires_cutter: requiresCutter,
+        eligibility_source: source === "candidate_consensus" && unresolved
+          ? "mixed_candidates" : source,
+        location_eligibility_unresolved: unresolved,
+      };
+    };
+
+    const locationId = Number(s.location_id);
+    if (Number.isInteger(locationId)) {
+      const location = getLocation(locationId);
+      if (location) return resolve([location], "location");
+    }
+
+    // candidate_location_ids in a history payload is a fetch-time snapshot.
+    // Once the item pool or a location is edited, use the current item master
+    // instead; otherwise an expanded history table can display a deleted
+    // point's old rule until the whole run is refetched.
+    const currentItem = typeof state.itemById === "function"
+      ? state.itemById(s.item_id) : null;
+    const hasItemId = s.item_id !== null && s.item_id !== undefined;
+    const candidateSource = currentItem && Array.isArray(currentItem.location_ids)
+      ? currentItem.location_ids
+      // A pre-v10/history fixture may not carry item_id.  Keep its candidate
+      // snapshot as a compatibility fallback; once an item is resolvable, the
+      // current catalog above is always authoritative.
+      : (hasItemId ? [] : (Array.isArray(s.candidate_location_ids) ? s.candidate_location_ids : []));
+    const candidateIds = [...new Set(candidateSource
+      .map((id) => Number(id)).filter(Number.isInteger))];
+    if (candidateIds.length) {
+      const candidates = candidateIds.map(getLocation);
+      if (candidates.every(Boolean)) return resolve(candidates, "candidate_consensus");
+    }
+    return null;
+  }
+
+  // v10 資格由位置解析。點位 catalog 已在本機時，展開中的歷史明細也能直接
+  // 重算，毋須以舊的展品旗標覆寫它。只有對接尚未升級的後端 payload（完全
+  // 沒有 v10 effective 欄位）才讀舊欄位，讓前端部署先後不一致時仍能顯示。
   function sightingWithCurrentEligibility(s) {
-    if (!s || typeof s !== "object" || typeof state.itemById !== "function") return s;
-    if (s.item_id === null || s.item_id === undefined) {
-      if (s.item_requires_two_players === null && s.item_requires_cutter === null) return s;
-      return Object.assign({}, s, {
-        item_requires_two_players: null,
-        item_requires_cutter: null,
-      });
+    const fromLocations = currentLocationEligibility(s);
+    if (fromLocations) return fromLocations;
+    const currentItem = typeof state.itemById === "function"
+      ? state.itemById(s.item_id) : null;
+    if (currentItem && Array.isArray(currentItem.location_ids) && !currentItem.location_ids.length) {
+      // The live item still exists but its candidate pool is now empty.  Keep
+      // the deprecated item flags only as the explicit no-location fallback;
+      // never retain the fetch-time v10 effective fields.
+      return {
+        ...s,
+        candidate_location_ids: [],
+        eligibility_requires_two_players: !!currentItem.requires_two_players,
+        eligibility_requires_cutter: !!currentItem.requires_cutter,
+        eligibility_source: "legacy_item",
+        location_eligibility_unresolved: false,
+      };
     }
-    const item = state.itemById(s.item_id);
-    if (!item) {
-      if (s.item_requires_two_players === null && s.item_requires_cutter === null) return s;
-      return Object.assign({}, s, {
-        item_requires_two_players: null,
-        item_requires_cutter: null,
-      });
+    // The item was present in the fetched history but has since been removed
+    // from the live catalog.  Do not keep its stale effective flags alive in
+    // the expanded history table; there is no current location authority.
+    if (typeof state.itemById === "function"
+      && s.item_id !== null && s.item_id !== undefined
+      && !currentItem) {
+      return {
+        ...s,
+        candidate_location_ids: [],
+        eligibility_requires_two_players: null,
+        eligibility_requires_cutter: null,
+        eligibility_source: "unmatched",
+        location_eligibility_unresolved: false,
+      };
     }
-    const twoPlayers = !!item.requires_two_players;
-    const cutter = !!item.requires_cutter;
-    if (s.item_requires_two_players === twoPlayers && s.item_requires_cutter === cutter) return s;
-    return Object.assign({}, s, {
-      item_requires_two_players: twoPlayers,
-      item_requires_cutter: cutter,
-    });
+    if (!hasOwn(s, "eligibility_requires_two_players")
+      && !hasOwn(s, "eligibility_requires_cutter")) {
+      // Pre-v10 payloads did not carry effective eligibility.  If there is no
+      // resolvable point policy, retain their old live-master behaviour so an
+      // already-open history table still follows an item edit.  This branch is
+      // deliberately after currentLocationEligibility(): known/candidate
+      // locations always remain authoritative in v10.
+      const currentItem = typeof state.itemById === "function" && s.item_id !== null && s.item_id !== undefined
+        ? state.itemById(s.item_id)
+        : null;
+      const legacyFlag = (field) => {
+        if (currentItem && typeof currentItem[field] === "boolean") return currentItem[field];
+        const sightingField = `item_${field}`;
+        return typeof s[sightingField] === "boolean" ? s[sightingField] : null;
+      };
+      return {
+        ...s,
+        eligibility_requires_two_players: legacyFlag("requires_two_players"),
+        eligibility_requires_cutter: legacyFlag("requires_cutter"),
+        location_eligibility_unresolved: false,
+      };
+    }
+    return s;
   }
 
   function finiteSightingNumber(value) {
@@ -729,9 +824,9 @@
       case "item":
         return sightingItemLabel(s);
       case "requires_two_players":
-        return typeof s.item_requires_two_players === "boolean" ? s.item_requires_two_players : null;
+        return typeof s.eligibility_requires_two_players === "boolean" ? s.eligibility_requires_two_players : null;
       case "requires_cutter":
-        return typeof s.item_requires_cutter === "boolean" ? s.item_requires_cutter : null;
+        return typeof s.eligibility_requires_cutter === "boolean" ? s.eligibility_requires_cutter : null;
       case "price":
       case "item_bag_pct":
         return finiteSightingNumber(s[column.key]);
@@ -779,9 +874,12 @@
     }).map((entry) => entry.sighting);
   }
 
-  function sightingRequirementCell(value) {
-    const text = value === true ? "是" : (value === false ? "否" : "—");
-    return ui.el("td", { class: "sighting-requirement" }, [text]);
+  function sightingRequirementCell(value, unresolved) {
+    const text = value === true ? "是" : (value === false ? "否" : (unresolved ? "待判定" : "—"));
+    return ui.el("td", {
+      class: "sighting-requirement" + (unresolved ? " text-bad" : ""),
+      title: unresolved ? "候選點位的資格規則不一致；請先手動指派實際位置。" : "",
+    }, [text]);
   }
 
   function tableFromSightingContainer(container) {
@@ -1059,8 +1157,8 @@
       ui.el("td", {}, [ui.fmtTime(s.recorded_at)]),
       buildLocationCell(s, opts, replaceRow),
       ui.el("td", {}, [nameCell]),
-      sightingRequirementCell(s.item_requires_two_players),
-      sightingRequirementCell(s.item_requires_cutter),
+      sightingRequirementCell(s.eligibility_requires_two_players, s.location_eligibility_unresolved),
+      sightingRequirementCell(s.eligibility_requires_cutter, s.location_eligibility_unresolved),
       ui.el("td", {}, [priceCell]),
       ui.el("td", {}, [s.item_bag_pct !== null && s.item_bag_pct !== undefined ? s.item_bag_pct + "%" : "-"]),
       ui.el("td", { class: "mono" }, [cpCellText(s)]),
@@ -1282,6 +1380,9 @@
     const labels = {
       requires_two_players: "需要至少兩名玩家",
       requires_cutter: "需要切割器",
+      requires_two_players_unresolved: "是否需要雙人尚未判定（請先指派實際位置）",
+      requires_cutter_unresolved: "是否需要切割器尚未判定（請先指派實際位置）",
+      location_eligibility_unresolved: "候選點位資格尚未完整判定",
       capacity_unfit: "背包容量不足",
       cutter_mode_pending: "切割器取得方式待確認",
       postal_van_price_unconfirmed: "郵局車價格尚未確認",
@@ -1298,6 +1399,8 @@
     switch (safeWarning.code) {
       case "requested_item_ineligible":
         return `⚠ 買家指定品${item}不符合資格：${reasons}。`;
+      case "location_eligibility_unresolved":
+        return `⚠ ${item || "此展品"}的候選點位資格尚未完整判定，已依本方案需求保守排除；請在偵察紀錄中指派實際位置（${reasons || "資格未判定"}）。`;
       case "requested_item_unfit":
         return `⚠ 買家指定品${item}裝不下：${reasons}。`;
       case "cutter_mode_pending":

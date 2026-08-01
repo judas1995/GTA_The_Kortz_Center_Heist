@@ -10,6 +10,7 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
     state_js = root / "app" / "static" / "js" / "state.js"
     map_js = root / "app" / "static" / "js" / "map.js"
     stats_js = root / "app" / "static" / "js" / "stats.js"
+    runs_js = root / "app" / "static" / "js" / "runs.js"
     script = textwrap.dedent(
         r"""
         const assert = require("assert");
@@ -241,7 +242,7 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
         };
         context.window = context;
         vm.createContext(context);
-        const [statePath, mapPath, statsPath] = process.argv.slice(-3);
+        const [statePath, mapPath, statsPath, runsPath] = process.argv.slice(-4);
         vm.runInContext(fs.readFileSync(statePath, "utf8"), context);
 
         function deferred() {
@@ -264,8 +265,9 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
         (async () => {
           const { state } = context.App;
 
-          // state.js: same-id reconcile keeps identity, flags are dynamic view fields,
-          // and the source/persisted sighting payload is not mutated with them.
+          // state.js: same-id reconcile keeps identity.  v10 keeps item flags as
+          // deprecated master data; active eligibility is location-derived and is
+          // not overwritten merely because an item row changed.
           const persistedSighting = { uid: "s-1", item_id: 1, raw_text: "原始" };
           const liveSighting = { ...persistedSighting, item_name: "舊名", item_bag_pct: 10,
             candidate_location_ids: [], item_requires_two_players: false, item_requires_cutter: false };
@@ -274,8 +276,8 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
           state.activeRun = { id: 8, sightings: [liveSighting] };
           const merged = state.upsertItem({ ...oldItem, requires_two_players: true, requires_cutter: true });
           assert.strictEqual(merged, oldItem, "same id must retain the item object");
-          assert.strictEqual(liveSighting.item_requires_two_players, true);
-          assert.strictEqual(liveSighting.item_requires_cutter, true);
+          assert.strictEqual(liveSighting.item_requires_two_players, false);
+          assert.strictEqual(liveSighting.item_requires_cutter, false);
           assert.strictEqual(Object.hasOwn(persistedSighting, "item_requires_two_players"), false, "dynamic flags stay out of persisted sighting payloads");
           state.items.splice(0);
           state.emit("items", state.items);
@@ -382,350 +384,400 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
           assert.strictEqual(microtaskItem.name, "microtask fresh");
           assert.strictEqual(microtaskItem.requires_cutter, true);
 
-          // map.js: two visible rows for one shared-pool item stay in sync; create and
-          // edit bodies always contain both flags, including defaults and atomic failure.
-          const mapItem = { id: 1, name: "共用展品", bag_pct: 10, location_ids: [11, 12], type: "secondary", requires_two_players: false, requires_cutter: false };
-          const localDeleteMapItem = { id: 90, name: "本地刪除雙列", bag_pct: 10, location_ids: [11, 12], type: "secondary", requires_two_players: false, requires_cutter: false };
-          const externalDeleteMapItem = { id: 91, name: "外部刪除雙列", bag_pct: 10, location_ids: [11, 12], type: "secondary", requires_two_players: false, requires_cutter: false };
-          state.items = [mapItem, localDeleteMapItem, externalDeleteMapItem];
-          state.locations = [
-            { id: 11, name: "金庫 A", floor: "VAULT", x: null, y: null, show_on_map: false },
-            { id: 12, name: "金庫 B", floor: "VAULT", x: null, y: null, show_on_map: false },
-          ];
+          // v10：共用展品仍會在每個點位列顯示，但資格控制項只屬於點位。
+          const mapItem = {
+            id: 1, name: "共用展品", bag_pct: 10, location_ids: [11, 12],
+            type: "secondary", requires_two_players: true, requires_cutter: true,
+          };
+          const localDeleteItem = {
+            id: 90, name: "本地刪除雙列", bag_pct: 10, location_ids: [11, 12],
+            type: "secondary", requires_two_players: false, requires_cutter: false,
+          };
+          const externalDeleteItem = {
+            id: 91, name: "外部刪除雙列", bag_pct: 10, location_ids: [11, 12],
+            type: "secondary", requires_two_players: false, requires_cutter: false,
+          };
+          const locationA = {
+            id: 11, name: "金庫 A", floor: "VAULT", x: null, y: null, show_on_map: false,
+            requires_two_players: false, requires_cutter: false,
+          };
+          const locationB = {
+            id: 12, name: "金庫 B", floor: "VAULT", x: null, y: null, show_on_map: false,
+            requires_two_players: false, requires_cutter: false,
+          };
+          state.items = [mapItem, localDeleteItem, externalDeleteItem];
+          state.locations = [locationA, locationB];
+          state.activeRun = { id: 8, sightings: [] };
+          context.App.api.getActiveRun = async () => ({ id: 8 });
+          context.App.api.getRun = async () => state.activeRun;
+          context.App.api.listLocations = async () => state.locations.map((location) => ({ ...location }));
+
           vm.runInContext(fs.readFileSync(mapPath, "utf8"), context);
           context.App.map.init();
           await document.getElementById("vault-panel-btn").dispatch("click");
           const sidebar = document.getElementById("sidebar-body");
-          const flagRows = findAll(sidebar, (node) => classNames(node).includes("item-row") && flagsIn(node).length === 2);
-          const itemRowsNamed = (name) => flagRows.filter((row) => findAll(row, (node) => node.tag === "input" && node.type === "text" && node.value === name).length);
-          const existingRows = itemRowsNamed(mapItem.name);
-          const addRows = flagRows.filter((row) => findAll(row, (node) => node.placeholder === "新展品名稱").length);
-          assert.strictEqual(existingRows.length, 2, "shared item should render in both vault rows");
-          const [mapTwo, mapCutter] = flagsIn(existingRows[0]);
-          const [otherMapTwo, otherMapCutter] = flagsIn(existingRows[1]);
-          assert.strictEqual(mapTwo.checked, false);
-          assert.strictEqual(mapCutter.checked, false);
+          const pointGroups = findAll(sidebar, (node) => attrValue(node, "aria-label") === "點位取得資格");
+          assert.strictEqual(pointGroups.length, 2, "each vault point owns one eligibility editor");
+          assert.strictEqual(state.itemsByLocation(11).filter((item) => item.id === mapItem.id).length, 1);
+          assert.strictEqual(state.itemsByLocation(12).filter((item) => item.id === mapItem.id).length, 1);
+          const mapAddRows = findAll(sidebar, (node) => classNames(node).includes("item-row")
+            && elementChildren(node).some((child) => child.placeholder === "新展品名稱"));
+          assert(mapAddRows.length >= 2);
+          assert(mapAddRows.every((row) => flagsIn(row).length === 0), "new item forms omit location-owned flags");
+
+          const [mapTwo, mapCutter] = flagsIn(pointGroups[0]);
           const mapBodies = [];
           const mapUpdate = deferred();
-          context.App.api.updateItem = (_id, body) => { mapBodies.push(body); return mapUpdate.promise; };
+          context.App.api.updateLocation = (_id, body) => { mapBodies.push(body); return mapUpdate.promise; };
           mapTwo.checked = true;
           const mapSaving = mapTwo.dispatch("change");
           assert.strictEqual(mapTwo.disabled, true);
           assert.strictEqual(mapCutter.disabled, true);
-          assert.strictEqual(otherMapTwo.disabled, true, "global pending locks the other map row");
-          assert.strictEqual(otherMapCutter.disabled, true, "global pending locks the other map row");
-          state.emit("items", state.items); // old catalog/state event while the editor is pending
-          assert.strictEqual(mapTwo.checked, true, "pending map editor must retain the user choice");
-          mapUpdate.resolve({ ...mapItem, requires_two_players: true, requires_cutter: true });
+          state.emit("locations", state.locations);
+          assert.strictEqual(mapTwo.checked, true, "pending point draft survives a catalog event");
+          mapUpdate.resolve({ ...locationA, requires_two_players: true, requires_cutter: false });
           await mapSaving;
           assertFlagPayload(mapBodies[0], true, false);
+          assert.strictEqual(state.locationById(11).requires_two_players, true);
           assert.strictEqual(mapTwo.checked, true);
-          assert.strictEqual(mapCutter.checked, true, "server truth updates the initiating row");
-          assert.strictEqual(otherMapTwo.checked, true);
-          assert.strictEqual(otherMapCutter.checked, true, "server truth updates the other shared-pool row");
-          assert.strictEqual(otherMapTwo.disabled, false);
-          assert.strictEqual(otherMapCutter.disabled, false);
-          context.App.api.updateItem = async (_id, body) => { mapBodies.push(body); throw new Error("offline"); };
-          mapCutter.checked = false;
-          await mapCutter.dispatch("change");
-          assertFlagPayload(mapBodies[1], true, false);
-          assert.strictEqual(mapTwo.checked, true, "failed map update reverts both values atomically");
-          assert.strictEqual(mapCutter.checked, true);
+          assert.strictEqual(mapCutter.checked, false);
 
-          const localDeleteRows = itemRowsNamed(localDeleteMapItem.name);
-          assert.strictEqual(localDeleteRows.length, 2);
+          // A successful location PUT must remain visible even when the
+          // best-effort active-run refresh fails afterwards.
+          const getActiveRunBeforeMapRefreshFailure = context.App.api.getActiveRun;
+          context.App.api.updateLocation = async (_id, body) => {
+            mapBodies.push(body);
+            return { ...state.locationById(11), ...body };
+          };
+          context.App.api.getActiveRun = async () => { throw new Error("active run unavailable"); };
+          mapCutter.checked = true;
+          await mapCutter.dispatch("change");
+          assertFlagPayload(mapBodies[1], true, true);
+          assert.strictEqual(state.locationById(11).requires_cutter, true);
+          assert.strictEqual(mapCutter.checked, true, "refresh failure keeps persisted map draft");
+          assert(toasts.some((toast) => toast.kind === "warning" && toast.message.includes("同步失敗")));
+          context.App.api.getActiveRun = getActiveRunBeforeMapRefreshFailure;
+
+              context.App.api.updateLocation = async (_id, body) => {
+                mapBodies.push(body);
+                throw new Error("offline");
+              };
+              mapCutter.checked = false;
+              await mapCutter.dispatch("change");
+              assertFlagPayload(mapBodies[2], true, false);
+              assert.strictEqual(mapTwo.checked, true, "failed point update restores both values atomically");
+              assert.strictEqual(mapCutter.checked, true);
+
+          // Shared-pool row operations still cover both point rows after the
+          // eligibility controls moved from item to location.
+          const rowsNamed = (name) => findAll(sidebar, (node) => classNames(node).includes("item-row")
+            && findAll(node, (child) => child.tag === "input" && child.type === "text" && child.value === name).length);
+          const localDeleteRows = rowsNamed(localDeleteItem.name);
+          assert.strictEqual(localDeleteRows.length, 2, "shared item still renders in both point rows");
           context.App.api.deleteItem = async () => {};
           const localDeleteButton = findAll(localDeleteRows[0], (node) => node.tag === "button" && node.title === "刪除展品")[0];
           await localDeleteButton.dispatch("click");
-          assert(localDeleteRows.every((row) => !row.isConnected), "local delete removes every shared-pool row for the id");
+          assert(localDeleteRows.every((row) => !row.isConnected), "local delete removes both shared rows");
           assert.strictEqual(state.itemById(90), null);
 
-          const externalDeleteRows = itemRowsNamed(externalDeleteMapItem.name);
+          const externalDeleteRows = rowsNamed(externalDeleteItem.name);
           assert.strictEqual(externalDeleteRows.length, 2);
           context.App.api.listItems = async () => state.items.filter((item) => item.id !== 91).map((item) => ({ ...item }));
           await state.refreshItems();
-          assert(externalDeleteRows.every((row) => !row.isConnected), "external catalog delete removes every shared-pool row for the id");
+          assert(externalDeleteRows.every((row) => !row.isConnected), "catalog deletion removes both shared rows");
           assert.strictEqual(state.itemById(91), null);
 
-          const addRow = addRows[0];
-          const [newMapTwo, newMapCutter] = flagsIn(addRow);
-          assert.strictEqual(newMapTwo.checked, false, "new map item defaults to unchecked");
-          assert.strictEqual(newMapCutter.checked, false, "new map item defaults to unchecked");
-          const mapName = findAll(addRow, (node) => node.placeholder === "新展品名稱")[0];
-          const mapAddButton = findAll(addRow, (node) => node.tag === "button" && node.textContent === "新增")[0];
+          // A double click on a shared-point add form must still issue one POST;
+          // the form no longer carries item-level eligibility controls.
+          const mapAdd = mapAddRows[0];
+          const mapName = findAll(mapAdd, (node) => node.placeholder === "新展品名稱")[0];
+          const mapAddButton = findAll(mapAdd, (node) => node.tag === "button" && node.textContent === "新增")[0];
           const mapCreateBodies = [];
           const mapCreate = deferred();
           context.App.api.createItem = (body) => { mapCreateBodies.push(body); return mapCreate.promise; };
           mapName.value = "地圖新增";
-          newMapTwo.checked = true;
-          newMapCutter.checked = true;
           const firstMapCreate = mapAddButton.dispatch("click");
           const duplicateMapCreate = mapAddButton.dispatch("click");
           assert.strictEqual(mapCreateBodies.length, 1, "map double click sends one POST");
-          assert.strictEqual(mapName.disabled, true);
-          assert.strictEqual(newMapTwo.disabled, true);
-          assert.strictEqual(newMapCutter.disabled, true);
           assert.strictEqual(mapAddButton.disabled, true);
-          mapCreate.resolve({ ...mapCreateBodies[0], id: 2 });
+          mapCreate.resolve({ ...mapCreateBodies[0], id: 50 });
           await Promise.all([firstMapCreate, duplicateMapCreate]);
-          assert.strictEqual(mapCreateBodies[0].requires_two_players, true);
-          assert.strictEqual(mapCreateBodies[0].requires_cutter, true);
-          assert.strictEqual(newMapTwo.checked, false, "successful map create resets flags");
-          assert.strictEqual(newMapCutter.checked, false, "successful map create resets flags");
-          assert.strictEqual(mapName.disabled, false);
-          assert.strictEqual(mapAddButton.disabled, false);
-
-          context.App.api.createItem = async (body) => { mapCreateBodies.push(body); throw new Error("offline"); };
-          mapName.value = "地圖失敗草稿";
-          newMapTwo.checked = false;
-          newMapCutter.checked = true;
+          assert.strictEqual(Object.hasOwn(mapCreateBodies[0], "requires_two_players"), false);
+          assert.strictEqual(Object.hasOwn(mapCreateBodies[0], "requires_cutter"), false);
+          context.App.api.createItem = async () => { throw new Error("offline"); };
+          mapName.value = "地圖失敗保留";
           await mapAddButton.dispatch("click");
-          assert.strictEqual(mapName.value, "地圖失敗草稿", "failed map create retains draft");
-          assert.strictEqual(newMapTwo.checked, false);
-          assert.strictEqual(newMapCutter.checked, true);
-          assert.strictEqual(mapAddButton.disabled, false);
+          assert.strictEqual(mapName.value, "地圖失敗保留", "map create failure retains the draft input");
 
-          // stats.js: overlapping activations and catalog events cannot let an old
-          // stats snapshot overwrite newer item-master truth.
-          const statsItem = state.upsertItem({ ...mapItem, name: "B item", location_ids: [], requires_two_players: true, requires_cutter: false });
-          const secondStatsItem = state.upsertItem({ ...state.itemById(2), name: "A item" });
-          const statsRow = {
-            item_id: 1, name: "B item", location_ids: [], location_names: [], bag_pct: 10,
-            requires_two_players: true, requires_cutter: false, sighting_count: 0, requested_count: 0,
+          // A location GET that started before a confirmed PUT cannot overwrite it.
+          const currentA = state.locationById(11);
+          const staleA = { ...currentA };
+          const locationGets = [];
+          context.App.api.listLocations = () => new Promise((resolve) => locationGets.push(resolve));
+          const locationCatalog = state.refreshLocations();
+          state.upsertLocation({ ...currentA, requires_two_players: false, requires_cutter: true });
+          locationGets[0]([staleA, { ...locationB }]);
+          for (let turn = 0; turn < 5 && locationGets.length < 2; turn += 1) {
+            await new Promise((resolve) => setImmediate(resolve));
+          }
+          assert.strictEqual(locationGets.length, 2, "location epoch mismatch schedules one follow-up GET");
+          locationGets[1](state.locations.map((location) => ({ ...location })));
+          await locationCatalog;
+          assert.strictEqual(state.locationById(11), currentA, "location refresh reconciles in place");
+          assert.strictEqual(currentA.requires_two_players, false);
+          assert.strictEqual(currentA.requires_cutter, true);
+
+          // 統計頁以點位摘要呈現資格；同一個原子 payload 也由點位卡片送出。
+          context.App.api.statsItems = async () => [{
+            item_id: 1, name: "共用展品", location_ids: [11, 12], location_names: ["金庫 A", "金庫 B"],
+            location_eligibility: [
+              { location_id: 11, name: "金庫 A", requires_two_players: false, requires_cutter: true },
+              { location_id: 12, name: "金庫 B", requires_two_players: false, requires_cutter: false },
+            ],
+            bag_pct: 10, sighting_count: 0, requested_count: 0,
             price_min: null, price_avg: null, price_max: null, cp_value: null, cp_min: null, cp_max: null,
-          };
-          const statsRow2 = {
-            item_id: 2, name: "A item", location_ids: [11], location_names: ["北翼"], bag_pct: 20,
-            requires_two_players: true, requires_cutter: true, sighting_count: 0, requested_count: 0,
-            price_min: null, price_avg: null, price_max: null, cp_value: null, cp_min: null, cp_max: null,
-          };
-          const statsItemLoads = [];
-          context.App.api.statsItems = () => new Promise((resolve) => statsItemLoads.push(resolve));
-          context.App.api.statsLocations = async () => [];
+          }];
+          context.App.api.statsLocations = async () => state.locations.map((location) => ({
+            location_id: location.id, name: location.name, floor: location.floor,
+            requires_two_players: location.requires_two_players, requires_cutter: location.requires_cutter,
+            items: location.id === 11 ? [{ name: "共用展品", sighting_count: 0 }] : [],
+          }));
           context.App.api.listRuns = async () => [];
           vm.runInContext(fs.readFileSync(statsPath, "utf8"), context);
           context.App.stats.init();
-          const staleActivation = context.App.stats.activate();
-          const currentActivation = context.App.stats.activate();
-          state.upsertItem({ ...statsItem, name: "C during load", requires_two_players: false, requires_cutter: true });
-          statsItemLoads[1]([statsRow, statsRow2]);
-          await currentActivation;
-          let readonly = findAll(document.getElementById("stats-content"), (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
-          let readonlyCells = elementChildren(readonly);
-          assert.strictEqual(readonlyCells[0].textContent, "C during load", "catalog event during load wins over stats snapshot");
-          assert.strictEqual(readonlyCells[3].textContent, "否");
-          assert.strictEqual(readonlyCells[4].textContent, "是");
-          statsItemLoads[0]([{ ...statsRow, name: "old activation", requires_two_players: true, requires_cutter: false }, statsRow2]);
-          await staleActivation;
-          readonlyCells = elementChildren(readonly);
-          assert.strictEqual(readonlyCells[0].textContent, "C during load", "older activation cannot overwrite the current render");
-          assert.strictEqual(readonlyCells[3].textContent, "否");
-          assert.strictEqual(readonlyCells[4].textContent, "是");
-
-          // Read-only catalog updates mutate/move existing rows to preserve node
-          // identity while keeping the active name/flag sort order coherent.
-          state.upsertItem({ ...state.itemById(1), name: "D sync", requires_two_players: true, requires_cutter: false });
-          const readonlyAfterCatalog = findAll(document.getElementById("stats-content"), (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
-          assertSameNode(readonlyAfterCatalog, readonly, "read-only catalog sync keeps the row node");
-          readonlyCells = elementChildren(readonly);
-          assert.strictEqual(readonlyCells[0].textContent, "D sync");
-          assert.strictEqual(readonlyCells[3].textContent, "是");
-          assert.strictEqual(readonlyCells[4].textContent, "否");
-
+          await context.App.stats.activate();
           const statsRoot = document.getElementById("stats-content");
-          const renderedItemIds = () => findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") !== undefined)
-            .map((node) => Number(attrValue(node, "data-item-id")));
-          const expectedNameIds = () => state.items.filter((item) => item.type === "secondary")
-            .slice().sort((a, b) => a.name.localeCompare(b.name)).map((item) => item.id);
-          state.upsertItem({ id: 70, name: "C item", bag_pct: 30, location_ids: [], type: "secondary", requires_two_players: false, requires_cutter: true });
-          assert.strictEqual(renderedItemIds().join(","), expectedNameIds().join(","), "new catalog row is inserted in name sort order");
+          assert(findAll(statsRoot, (node) => node.tag === "th" && node.textContent.startsWith("點位資格")).length === 1);
+          const initialStatsRow = findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
+          assert(elementChildren(initialStatsRow)[3].textContent.includes("金庫 A"), "initial stats response is normalized with location eligibility text");
 
-          const flagHeader = findAll(statsRoot, (node) => node.tag === "th" && node.textContent.startsWith("雙人才能搶"))[0];
-          await flagHeader.dispatch("click");
-          assert(findAll(statsRoot, (node) => node.tag === "th" && node.textContent === "雙人才能搶 ▲").length, "active flag header remains consistent");
-          const flagsAreSorted = () => renderedItemIds().map((id) => Number(!!state.itemById(id).requires_two_players)).join("");
-          assert.strictEqual(flagsAreSorted(), "011", "flag sort initially orders false before true");
-          readonly = findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
-          state.upsertItem({ ...state.itemById(1), requires_two_players: false, requires_cutter: true });
-          assertSameNode(findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0], readonly, "flag-sort reconciliation moves rather than rebuilds a row");
-          assert.strictEqual(flagsAreSorted(), "001", "changed flag reorders existing rows");
-          state.upsertItem({ id: 71, name: "E item", bag_pct: 15, location_ids: [], type: "secondary", requires_two_players: false, requires_cutter: false });
-          assert(findAll(statsRoot, (node) => attrValue(node, "data-item-id") === "71").length, "new flag-sorted row is rendered");
-          assert.strictEqual(flagsAreSorted(), "0001", "new row follows the active flag sort");
-
-          const readonlyBeforePendingSort = findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
-          const pendingSortUpdate = deferred();
-          context.App.api.updateItem = () => pendingSortUpdate.promise;
-          mapTwo.checked = true;
-          const pendingSortSave = mapTwo.dispatch("change");
-          pendingSortUpdate.resolve({ ...state.itemById(1), requires_two_players: true, requires_cutter: true });
-          await pendingSortSave;
-          assertSameNode(findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0], readonlyBeforePendingSort, "pending settle keeps the read-only row node");
-          assert.strictEqual(flagsAreSorted(), "0011", "pending server truth restores the active flag sort");
-          assert.strictEqual(elementChildren(readonlyBeforePendingSort)[3].textContent, "是");
-          state.upsertItem({ ...state.itemById(1), requires_two_players: false, requires_cutter: true });
-          assert.strictEqual(flagsAreSorted(), "0001");
-
-          const editButton = findAll(document.getElementById("stats-content"), (node) => node.tag === "button" && node.textContent === "編輯模式")[0];
-          await editButton.dispatch("click");
-          let editable = findAll(document.getElementById("stats-content"), (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
-          let [statsTwo, statsCutter] = flagsIn(editable);
-          const statsBodies = [];
-          const statsUpdate = deferred();
-          context.App.api.updateItem = (_id, body) => { statsBodies.push(body); return statsUpdate.promise; };
-          statsTwo.checked = true;
-          statsTwo.focus();
-          const statsSaving = statsTwo.dispatch("change");
-          assert.strictEqual(statsTwo.disabled, true);
-          assert.strictEqual(statsCutter.disabled, true);
-          assert.strictEqual(mapTwo.disabled, true, "stats pending locks map row one");
-          assert.strictEqual(otherMapTwo.disabled, true, "stats pending locks map row two");
-          state.emit("items", state.items);
-          assert.strictEqual(statsTwo.checked, true, "pending stats draft survives old catalog event");
-          statsUpdate.resolve({ ...statsItem, requires_two_players: true, requires_cutter: false });
-          await statsSaving;
-          assertFlagPayload(statsBodies[0], true, true);
-          assert.strictEqual(state.itemById(1).requires_cutter, false, "stats PUT uses server truth globally");
-          assert.strictEqual(editable.isConnected, true, "flag success keeps the stats row connected");
-          assert.strictEqual(statsTwo.isConnected, true, "flag success keeps the focused checkbox connected");
-          assertSameNode(document.activeElement, statsTwo, "flag success restores checkbox focus");
-          assert.strictEqual(mapCutter.checked, false, "settle syncs server truth back to map");
-          editable = findAll(document.getElementById("stats-content"), (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
-          [statsTwo, statsCutter] = flagsIn(editable);
-          context.App.api.updateItem = async (_id, body) => { statsBodies.push(body); throw new Error("offline"); };
-          statsCutter.checked = true;
-          await statsCutter.dispatch("change");
-          assertFlagPayload(statsBodies[1], true, true);
-          assert.strictEqual(statsTwo.checked, true, "failed stats update reverts both values atomically");
-          assert.strictEqual(statsCutter.checked, false);
-
-          // The reverse direction uses the same lock: a map edit disables stats and
-          // stats receives the map server truth in-place when pending settles.
-          const mapAfterStatsUpdate = deferred();
-          context.App.api.updateItem = (_id, body) => { mapBodies.push(body); return mapAfterStatsUpdate.promise; };
-          mapCutter.checked = true;
-          const mapSavingWithStatsOpen = mapCutter.dispatch("change");
-          assert.strictEqual(statsTwo.disabled, true, "map pending locks stats checkbox one");
-          assert.strictEqual(statsCutter.disabled, true, "map pending locks stats checkbox two");
-          mapAfterStatsUpdate.resolve({ ...state.itemById(1), requires_two_players: false, requires_cutter: true });
-          await mapSavingWithStatsOpen;
-          assert.strictEqual(statsTwo.checked, false);
-          assert.strictEqual(statsCutter.checked, true);
-          assertSameNode(findAll(document.getElementById("stats-content"), (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0], editable);
-
-          // External item master changes update the active editor in place. A new
-          // secondary gets a zero-stat row; primary/deleted items are removed.
-          statsCutter.focus();
-          state.upsertItem({ ...state.itemById(1), name: "跨入口即時", bag_pct: 25, requires_two_players: true, requires_cutter: false });
-          const editableName = findAll(editable, (node) => node.tag === "input" && node.type === "text")[0];
-          assert.strictEqual(editableName.value, "跨入口即時");
-          assertSameNode(document.activeElement, statsCutter, "external catalog sync preserves checkbox focus");
-          assert.strictEqual(statsCutter.isConnected, true);
-          const externalItem = state.upsertItem({ id: 77, name: "外部新增", bag_pct: 30, location_ids: [], type: "secondary", requires_two_players: false, requires_cutter: true });
-          assert(findAll(document.getElementById("stats-content"), (node) => attrValue(node, "data-item-id") === "77").length, "external secondary gets zero-stat row");
-          state.upsertItem({ ...externalItem, type: "primary" });
-          assert.strictEqual(findAll(document.getElementById("stats-content"), (node) => attrValue(node, "data-item-id") === "77").length, 0, "primary item is removed");
-          state.upsertItem({ id: 78, name: "待刪除", bag_pct: 10, location_ids: [], type: "secondary", requires_two_players: false, requires_cutter: false });
-          state.removeItem(78);
-          assert.strictEqual(findAll(document.getElementById("stats-content"), (node) => attrValue(node, "data-item-id") === "78").length, 0, "deleted item is removed");
-
-          const statsAdd = findAll(document.getElementById("stats-content"), (node) => classNames(node).includes("item-row") && findAll(node, (child) => child.placeholder === "展品名稱").length)[0];
-          const [newStatsTwo, newStatsCutter] = flagsIn(statsAdd);
-          assert.strictEqual(newStatsTwo.checked, false, "new stats item defaults to unchecked");
-          assert.strictEqual(newStatsCutter.checked, false, "new stats item defaults to unchecked");
-          const statsName = findAll(statsAdd, (node) => node.placeholder === "展品名稱")[0];
-          const statsAddButton = findAll(statsAdd, (node) => node.tag === "button" && node.textContent === "新增展品")[0];
-          const statsCreateBodies = [];
-          const statsCreate = deferred();
-          context.App.api.createItem = (body) => { statsCreateBodies.push(body); return statsCreate.promise; };
-          statsName.value = "統計新增";
-          newStatsTwo.checked = true;
-          newStatsCutter.checked = false;
-          const firstStatsCreate = statsAddButton.dispatch("click");
-          const duplicateStatsCreate = statsAddButton.dispatch("click");
-          assert.strictEqual(statsCreateBodies.length, 1, "stats double click sends one POST");
-          assert.strictEqual(statsName.disabled, true);
-          assert.strictEqual(newStatsTwo.disabled, true);
-          assert.strictEqual(newStatsCutter.disabled, true);
-          assert.strictEqual(statsAddButton.disabled, true);
-          statsCreate.resolve({ ...statsCreateBodies[0], id: 6 });
-          await Promise.all([firstStatsCreate, duplicateStatsCreate]);
-          assert.strictEqual(statsCreateBodies[0].requires_two_players, true);
-          assert.strictEqual(statsCreateBodies[0].requires_cutter, false);
-          assert.strictEqual(newStatsTwo.checked, false, "successful stats create resets flags");
-          assert.strictEqual(newStatsCutter.checked, false, "successful stats create resets flags");
-          assert.strictEqual(statsName.disabled, false);
-          assert.strictEqual(statsAddButton.disabled, false);
-
-          context.App.api.createItem = async (body) => { statsCreateBodies.push(body); return { ...body, id: 79 }; };
-          statsName.value = "統計預設旗標";
-          await statsAddButton.dispatch("click");
-          assert.strictEqual(statsCreateBodies[1].requires_two_players, false);
-          assert.strictEqual(statsCreateBodies[1].requires_cutter, false);
-
-          context.App.api.createItem = async (body) => { statsCreateBodies.push(body); throw new Error("offline"); };
-          statsName.value = "統計失敗草稿";
-          newStatsTwo.checked = true;
-          newStatsCutter.checked = true;
-          await statsAddButton.dispatch("click");
-          assert.strictEqual(statsName.value, "統計失敗草稿", "failed stats create retains draft");
-          assert.strictEqual(newStatsTwo.checked, true);
-          assert.strictEqual(newStatsCutter.checked, true);
-          assert.strictEqual(statsAddButton.disabled, false);
-
-          // Reopening the map rebuilds rows from item master truth, including flags.
-          await document.getElementById("vault-panel-btn").dispatch("click");
-          const reopenedCreatedRow = findAll(document.getElementById("sidebar-body"), (node) => classNames(node).includes("item-row")
-            && findAll(node, (child) => child.tag === "input" && child.value === "A item").length)[0];
-          const reopenedFlags = flagsIn(reopenedCreatedRow);
-          assert.strictEqual(reopenedFlags[0].checked, true);
-          assert.strictEqual(reopenedFlags[1].checked, true);
-
-          // A row operation can settle after the sidebar has rebuilt and registered
-          // a new Set for the same item id. Its stale unregister closure must not
-          // delete that new registry.
-          const registryRaceItem = state.upsertItem({ id: 92, name: "registry race", bag_pct: 10, location_ids: [11, 12], type: "secondary", requires_two_players: false, requires_cutter: false });
-          await document.getElementById("vault-panel-btn").dispatch("click");
-          const mapRowsNamed = (name) => findAll(document.getElementById("sidebar-body"), (node) => classNames(node).includes("item-row")
-            && findAll(node, (child) => child.tag === "input" && child.type === "text" && child.value === name).length);
-          const staleRegistryRows = mapRowsNamed(registryRaceItem.name);
-          assert.strictEqual(staleRegistryRows.length, 2);
-          const staleLocationList = findAll(staleRegistryRows[0], (node) => classNames(node).includes("loc-checklist"))[0];
-          const staleLocationChecks = findAll(staleLocationList, (node) => node.tag === "input" && node.type === "checkbox");
-          staleLocationChecks.find((node) => node.dataset.locId === "11").checked = false;
-          const staleLocationUpdate = deferred();
-          context.App.api.updateItem = (itemId, body) => {
-            assert.strictEqual(itemId, 92);
-            assert.strictEqual(body.location_ids.join(","), "12");
-            return staleLocationUpdate.promise;
-          };
-          await staleLocationList.dispatch("change");
-          await document.getElementById("vault-panel-btn").dispatch("click");
-          const rebuiltRegistryRows = mapRowsNamed(registryRaceItem.name);
-          assert.strictEqual(rebuiltRegistryRows.length, 2);
-          const rebuiltRegistryFlags = rebuiltRegistryRows.map((row) => flagsIn(row));
-          staleLocationUpdate.resolve({ ...registryRaceItem, location_ids: [12] });
-          for (let turn = 0; turn < 5 && registryRaceItem.location_ids.length !== 1; turn += 1) {
+          // A location catalog event during activate must invalidate the
+          // location snapshot too.  The response that started first (or the
+          // response that resolves first) cannot restore stale point flags.
+          const locationLoads = [];
+          context.App.api.statsLocations = () => new Promise((resolve) => locationLoads.push(resolve));
+          const staleLocationActivation = context.App.stats.activate();
+          const currentLocationActivation = context.App.stats.activate();
+          for (let turn = 0; turn < 5 && locationLoads.length < 2; turn += 1) {
             await new Promise((resolve) => setImmediate(resolve));
           }
-          assert.strictEqual(registryRaceItem.location_ids.join(","), "12");
+          assert.strictEqual(locationLoads.length, 2, "overlapping activate calls issue two location snapshots");
+          state.upsertLocation({ ...state.locationById(11), requires_cutter: false });
+          const staleLocationStats = state.locations.map((location) => ({
+            location_id: location.id, name: location.name, floor: location.floor,
+            requires_two_players: location.id === 11 ? true : !!location.requires_two_players,
+            requires_cutter: location.id === 11 ? true : !!location.requires_cutter,
+            items: [],
+          }));
+          locationLoads[1](staleLocationStats);
+          await currentLocationActivation;
+          const locationGroupsAfterCurrent = findAll(statsRoot, (node) => attrValue(node, "role") === "group");
+          const [, currentLocationCutter] = flagsIn(locationGroupsAfterCurrent[0]);
+          assert.strictEqual(currentLocationCutter.checked, false, "location event reconciles current flags after activate");
+          locationLoads[0](staleLocationStats);
+          await staleLocationActivation;
+          const locationGroupsAfterStale = findAll(statsRoot, (node) => attrValue(node, "role") === "group");
+          const [, afterStaleLocationCutter] = flagsIn(locationGroupsAfterStale[0]);
+          assert.strictEqual(afterStaleLocationCutter.checked, false, "stale location response cannot overwrite current flags");
+          context.App.api.statsLocations = async () => state.locations.map((location) => ({
+            location_id: location.id, name: location.name, floor: location.floor,
+            requires_two_players: location.requires_two_players, requires_cutter: location.requires_cutter,
+            items: location.id === 11 ? [{ name: "共用展品", sighting_count: 0 }] : [],
+          }));
 
-          state.setItemPending(92, true);
-          assert(rebuiltRegistryFlags.every((flags) => flags.every((input) => input.disabled)), "rebuilt controls retain global pending registration");
-          state.setItemPending(92, false);
-          assert(rebuiltRegistryFlags.every((flags) => flags.every((input) => !input.disabled)));
-          state.upsertItem({ ...registryRaceItem, requires_two_players: true, requires_cutter: true });
-          assert(rebuiltRegistryFlags.every((flags) => flags.every((input) => input.checked)), "rebuilt controls still receive server truth");
-          context.App.api.listItems = async () => state.items.filter((item) => item.id !== 92).map((item) => ({ ...item }));
-          await state.refreshItems();
-          assert(rebuiltRegistryRows.every((row) => !row.isConnected), "external delete still cleans every rebuilt row");
+          // Overlapping stats activations keep the newest response and retain
+          // the existing row node when the catalog changes during loading.
+          const statsLoads = [];
+          context.App.api.statsItems = () => new Promise((resolve) => statsLoads.push(resolve));
+          const staleActivation = context.App.stats.activate();
+          const currentActivation = context.App.stats.activate();
+          for (let turn = 0; turn < 5 && statsLoads.length < 2; turn += 1) {
+            await new Promise((resolve) => setImmediate(resolve));
+          }
+          assert.strictEqual(statsLoads.length, 2, "overlapping activate calls issue two snapshots");
+          state.upsertItem({ ...mapItem, name: "最新展品", location_ids: [11, 12] });
+          statsLoads[1]([{
+            item_id: 1, name: "舊快照", location_ids: [11, 12],
+            location_eligibility: [
+              { location_id: 11, name: "金庫 A", requires_two_players: false, requires_cutter: true },
+              { location_id: 12, name: "金庫 B", requires_two_players: false, requires_cutter: false },
+            ], bag_pct: 10, sighting_count: 0, requested_count: 0,
+            price_min: null, price_avg: null, price_max: null,
+            cp_value: null, cp_min: null, cp_max: null,
+          }]);
+          await currentActivation;
+          const currentStatsRoot = document.getElementById("stats-content");
+          const currentStatsRow = findAll(currentStatsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
+          assert.strictEqual(elementChildren(currentStatsRow)[0].textContent, "最新展品", "catalog event wins over stats response");
+          statsLoads[0]([{ item_id: 1, name: "最舊快照", location_ids: [], location_eligibility: [], bag_pct: 10,
+            sighting_count: 0, requested_count: 0, price_min: null, price_avg: null, price_max: null,
+            cp_value: null, cp_min: null, cp_max: null }]);
+          await staleActivation;
+          const afterStaleStatsRow = findAll(document.getElementById("stats-content"), (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
+          assertSameNode(afterStaleStatsRow, currentStatsRow, "stale activation preserves row identity");
+          assert.strictEqual(elementChildren(afterStaleStatsRow)[0].textContent, "最新展品");
 
-          const addFlagCombos = mapCreateBodies.concat(statsCreateBodies)
-            .map((body) => `${body.requires_two_players}:${body.requires_cutter}`);
-          assert(addFlagCombos.includes("true:true"));
-          assert(addFlagCombos.includes("false:true"));
-          assert(addFlagCombos.includes("true:false"));
-          assert(addFlagCombos.includes("false:false"));
+          const statsGroups = findAll(statsRoot, (node) => attrValue(node, "role") === "group");
+          assert.strictEqual(statsGroups.length, 2, "each location card exposes its eligibility editor");
+          const statsGroup = statsGroups[0];
+          const [statsTwo, statsCutter] = flagsIn(statsGroup);
+          const statsBodies = [];
+              context.App.api.updateLocation = async (id, body) => {
+                statsBodies.push(body);
+                return { ...state.locationById(id), ...body };
+              };
+              statsCutter.checked = true;
+              statsTwo.checked = true;
+          await statsTwo.dispatch("change");
+          assertFlagPayload(statsBodies[0], true, true);
+          assert.strictEqual(state.locationById(11).requires_two_players, true);
+          assert.strictEqual(state.locationById(11).requires_cutter, true);
+
+          // The two UI entry points share one location pending lock.  A stats
+          // save disables the map editor and an in-flight catalog event cannot
+          // replace its draft or let a stale whole-object PUT through.
+          const crossEditorUpdate = deferred();
+          context.App.api.updateLocation = (_id, body) => {
+            statsBodies.push(body);
+            return crossEditorUpdate.promise;
+          };
+          statsCutter.checked = false;
+          const crossEditorSave = statsCutter.dispatch("change");
+          assert.strictEqual(mapTwo.disabled, true, "stats pending locks map two-player control");
+          assert.strictEqual(mapCutter.disabled, true, "stats pending locks map cutter control");
+          state.emit("locations", state.locations);
+          assert.strictEqual(statsCutter.checked, false, "stats draft survives catalog event");
+          const getActiveRunBeforeStatsRefreshFailure = context.App.api.getActiveRun;
+          context.App.api.getActiveRun = async () => { throw new Error("active run unavailable"); };
+          crossEditorUpdate.resolve({ ...state.locationById(11), requires_two_players: true, requires_cutter: false });
+          await crossEditorSave;
+          assertFlagPayload(statsBodies[1], true, false);
+          assert.strictEqual(state.locationById(11).requires_cutter, false);
+          assert.strictEqual(mapCutter.checked, false, "map control receives stats server truth");
+          assert(toasts.some((toast) => toast.kind === "warning" && toast.message.includes("同步失敗")));
+          context.App.api.getActiveRun = getActiveRunBeforeStatsRefreshFailure;
+
+          // Read-only catalog reconciliation keeps the existing row node and
+          // restores sorting by the live point-eligibility text.
+          state.upsertItem({ id: 92, name: "排序用展品", bag_pct: 10, location_ids: [12], type: "secondary", requires_two_players: false, requires_cutter: false });
+          const eligibilityHeader = findAll(statsRoot, (node) => node.tag === "th" && node.textContent.startsWith("點位資格"))[0];
+          await eligibilityHeader.dispatch("click");
+          const readOnlyRow = findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
+          const sortedIdsBeforeCatalog = findAll(statsRoot, (node) => node.tag === "tr")
+            .slice(1).map((row) => attrValue(row, "data-item-id"));
+          assert(sortedIdsBeforeCatalog.indexOf("1") < sortedIdsBeforeCatalog.indexOf("92"));
+          state.upsertLocation({ ...state.locationById(11), requires_cutter: false });
+          const afterCatalogRow = findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
+          assertSameNode(afterCatalogRow, readOnlyRow, "catalog update preserves read-only row identity");
+          const sortedIdsAfterCatalog = findAll(statsRoot, (node) => node.tag === "tr")
+            .slice(1).map((row) => attrValue(row, "data-item-id"));
+          assert(sortedIdsAfterCatalog.indexOf("1") < sortedIdsAfterCatalog.indexOf("92"), "active point-eligibility sort survives catalog update");
+
+          const editButton = findAll(statsRoot, (node) => node.tag === "button" && node.textContent === "編輯模式")[0];
+          await editButton.dispatch("click");
+          const statsAdd = findAll(statsRoot, (node) => classNames(node).includes("item-row")
+            && elementChildren(node).some((child) => child.placeholder === "展品名稱"))[0];
+          assert.strictEqual(flagsIn(statsAdd).length, 0, "stats item form omits point-owned flags");
+          const statsName = findAll(statsAdd, (node) => node.placeholder === "展品名稱")[0];
+          const statsType = findAll(statsAdd, (node) => node.tag === "select")[0];
+          statsType.value = "secondary";
+              const statsAddButton = findAll(statsAdd, (node) => node.tag === "button" && node.textContent === "新增展品")[0];
+              const statsCreateBodies = [];
+              const statsCreate = deferred();
+              context.App.api.createItem = (body) => {
+                statsCreateBodies.push(body);
+                return statsCreate.promise;
+              };
+              statsName.value = "統計雙擊";
+              const firstStatsCreate = statsAddButton.dispatch("click");
+              const duplicateStatsCreate = statsAddButton.dispatch("click");
+              assert.strictEqual(statsCreateBodies.length, 1, "stats double click sends one POST");
+              assert.strictEqual(statsAddButton.disabled, true);
+              statsCreate.resolve({ ...statsCreateBodies[0], id: 51 });
+              await Promise.all([firstStatsCreate, duplicateStatsCreate]);
+              assert.strictEqual(Object.hasOwn(statsCreateBodies[0], "requires_two_players"), false);
+              assert.strictEqual(Object.hasOwn(statsCreateBodies[0], "requires_cutter"), false);
+              const secondaryRow = findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "51")[0];
+              assert(secondaryRow, "external secondary item appears in stats table");
+              assert.strictEqual(elementChildren(secondaryRow)[4].textContent, "0", "new secondary row starts with zero stats");
+              context.App.api.createItem = async () => { throw new Error("offline"); };
+              statsName.value = "統計失敗保留";
+              await statsAddButton.dispatch("click");
+              assert.strictEqual(statsName.value, "統計失敗保留", "stats create failure retains the draft input");
+
+              // A live secondary row can be promoted to primary or deleted
+              // without a full stats reload.
+              state.upsertItem({ ...state.itemById(51), type: "primary" });
+              assert.strictEqual(state.itemById(51).type, "primary");
+              assert.strictEqual(findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "51").length, 0, "primary conversion removes stats row");
+              context.App.api.createItem = async (body) => ({ ...body, id: 52 });
+              statsName.value = "統計刪除";
+              await statsAddButton.dispatch("click");
+              const deletableStatsRow = findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "52")[0];
+              assert(deletableStatsRow);
+              context.App.api.deleteItem = async () => {};
+              const statsDeleteButton = findAll(deletableStatsRow, (node) => node.tag === "button" && node.title === "刪除展品")[0];
+              await statsDeleteButton.dispatch("click");
+              assert.strictEqual(findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "52").length, 0, "external delete removes stats row");
+
+              // In edit mode, a catalog echo must update an unfocused input but
+              // never overwrite text the user is actively editing.
+              const editRowOne = findAll(statsRoot, (node) => node.tag === "tr" && attrValue(node, "data-item-id") === "1")[0];
+              const editNameOne = findAll(editRowOne, (node) => node.tag === "input" && node.type === "text")[0];
+              editNameOne.focus();
+              editNameOne.value = "使用者草稿";
+              state.upsertItem({ ...state.itemById(1), name: "外部同步名稱" });
+              assert.strictEqual(editNameOne.value, "使用者草稿", "focused edit input keeps the local draft");
+              document.activeElement = null;
+              state.upsertItem({ ...state.itemById(1), name: "外部同步名稱 2" });
+              assert.strictEqual(editNameOne.value, "外部同步名稱 2", "unfocused edit input follows catalog truth");
+
+              // 場次明細排序／顯示使用有效點位資格：已知位置取該點位，候選點位混合
+          // 則標為待判定，絕不回頭套用展品的 legacy flags。
+          vm.runInContext(fs.readFileSync(runsPath, "utf8"), context);
+          state.upsertLocation({ ...locationA, requires_two_players: true, requires_cutter: true });
+          state.upsertLocation({ ...locationB, requires_two_players: false, requires_cutter: false });
+          const knownLocation = {
+            uid: "known", location_id: 11, candidate_location_ids: [11, 12],
+            item_requires_two_players: false, item_requires_cutter: false,
+            eligibility_requires_two_players: false, eligibility_requires_cutter: false,
+            location_eligibility_unresolved: false,
+          };
+          const mixedCandidates = {
+            uid: "mixed", location_id: null, candidate_location_ids: [11, 12],
+            item_requires_two_players: false, item_requires_cutter: false,
+            eligibility_requires_two_players: false, eligibility_requires_cutter: false,
+            location_eligibility_unresolved: false,
+          };
+          const effectiveRows = context.App.runs.sortedSightings(
+            [knownLocation, mixedCandidates], { key: null, direction: 0 },
+          );
+          const knownEffective = effectiveRows.find((row) => row.uid === "known");
+          const mixedEffective = effectiveRows.find((row) => row.uid === "mixed");
+          assert.strictEqual(knownEffective.eligibility_requires_two_players, true);
+          assert.strictEqual(knownEffective.eligibility_requires_cutter, true);
+          assert.strictEqual(mixedEffective.eligibility_requires_two_players, null);
+          assert.strictEqual(mixedEffective.eligibility_requires_cutter, null);
+          assert.strictEqual(mixedEffective.location_eligibility_unresolved, true);
+
+          // A history row with a real item_id must follow the live item pool,
+          // not stale fetch-time candidate/effective fields.  An empty current
+          // pool is the only explicit legacy-item fallback.
+          const liveMixed = { ...mixedCandidates, item_id: 1 };
+          const liveMixedEffective = context.App.runs.sortedSightings(
+            [liveMixed], { key: null, direction: 0 },
+          )[0];
+          assert.strictEqual(liveMixedEffective.eligibility_source, "mixed_candidates");
+          assert.strictEqual(liveMixedEffective.eligibility_requires_two_players, null);
+          const currentItemBeforeLegacy = state.itemById(1);
+          state.upsertItem({ ...currentItemBeforeLegacy, location_ids: [], requires_two_players: true, requires_cutter: true });
+          const legacyEffective = context.App.runs.sortedSightings(
+            [{ ...liveMixed, eligibility_requires_two_players: false, eligibility_requires_cutter: false }],
+            { key: null, direction: 0 },
+          )[0];
+          assert.strictEqual(legacyEffective.eligibility_source, "legacy_item");
+          assert.strictEqual(legacyEffective.eligibility_requires_two_players, true);
+          assert.strictEqual(legacyEffective.eligibility_requires_cutter, true);
           assert(toasts.some((toast) => toast.kind === "error"), "failures should surface a toast");
         })().catch((error) => {
           console.error(error);
@@ -736,7 +788,7 @@ def test_item_flags_ui_state_map_and_stats_contract(tmp_path):
     script_file = tmp_path / "item_flags_ui_contract.js"
     script_file.write_text(script, encoding="utf-8")
     completed = subprocess.run(
-        ["node", "--max-old-space-size=64", str(script_file), str(state_js), str(map_js), str(stats_js)],
+        ["node", "--max-old-space-size=64", str(script_file), str(state_js), str(map_js), str(stats_js), str(runs_js)],
         check=False,
         capture_output=True,
         text=True,

@@ -166,7 +166,16 @@ def create_app(
         existing = db.get_location_by_name(conn, body.name)
         if existing is not None:
             raise HTTPException(409, "location name already exists")
-        created = db.create_location(conn, name=body.name, floor=body.floor, x=body.x, y=body.y, show_on_map=body.show_on_map)
+        created = db.create_location(
+            conn,
+            name=body.name,
+            floor=body.floor,
+            x=body.x,
+            y=body.y,
+            show_on_map=body.show_on_map,
+            requires_two_players=body.requires_two_players,
+            requires_cutter=body.requires_cutter,
+        )
         # REVIEW-4 L6：點位/展品異動沒有任何 WS 廣播，另一個分頁的
         # state.locations/state.items 停在舊快照——候選下拉 fallback 成看不懂
         # 的 `#id`、地圖留著已刪點位。廣播一個輕量的 catalog 事件，前端收到
@@ -181,6 +190,8 @@ def create_app(
         fields = body.model_dump(exclude_unset=True)
         _check_rename_conflict(lambda n: db.get_location_by_name(conn, n), fields.get("name"), location_id)
         updated = db.update_location(conn, location_id, **fields)
+        # 點位資格是 plans 的即時事實。sighting 的位置本身沒有改，所以不需要
+        # 重跑輪換池匹配；catalog 廣播會讓所有分頁重抓最新點位並重算方案。
         _broadcast_from_thread({"type": "catalog", "data": {"reason": "location_updated"}})
         return updated
 
@@ -684,8 +695,9 @@ def create_app(
         """Build one immutable plan snapshot from current catalogue facts.
 
         Sighting rows intentionally hold only the observed price/request state.
-        Eligibility lives on the item catalogue and is looked up here on every
-        request, so correcting an item's flags immediately changes every plan.
+        v10 eligibility is resolved from each sighting's actual (or candidate)
+        location here on every request; retained item flags are only a
+        no-candidate legacy fallback.
         """
 
         run_id = run["id"]
@@ -697,6 +709,7 @@ def create_app(
             item = db.get_item(conn, sighting["item_id"])
             if item is None or item["type"] != "secondary":
                 continue
+            eligibility = services.sighting_location_eligibility(conn, sighting, item)
             loot.append(
                 plans.Loot(
                     uid=str(sighting["uid"]),
@@ -704,8 +717,11 @@ def create_app(
                     price=int(sighting["price"]),
                     bag_pct=float(item["bag_pct"]),
                     is_requested=bool(sighting["is_requested"]),
-                    requires_two_players=bool(item.get("requires_two_players")),
-                    requires_cutter=bool(item.get("requires_cutter")),
+                    requires_two_players=eligibility["requires_two_players"],
+                    requires_cutter=eligibility["requires_cutter"],
+                    eligibility_source=eligibility["source"],
+                    candidate_location_ids=tuple(eligibility["candidate_location_ids"]),
+                    location_eligibility_unresolved=bool(eligibility["unresolved"]),
                 )
             )
 
@@ -798,7 +814,7 @@ def create_app(
         excluded_cutter_items = [
             entry["item"]
             for entry in result["excluded_items"]
-            if "requires_cutter" in entry["reasons"]
+            if any(reason in entry["reasons"] for reason in ("requires_cutter", "requires_cutter_unresolved"))
         ]
         result.update(
             {

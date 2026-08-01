@@ -129,25 +129,28 @@ def test_new_run_snapshots_economics_settings_and_defaults_to_purchased_cutter(t
 def test_optimizer_includes_primary_bonus_cutter_cost_postal_van_and_per_player(tmp_path):
     client = make_client(tmp_path)
     with client:
-        loc = client.post(
+        cutter_loc = client.post(
+                "/api/locations",
+                json={"name": "B1F-A", "floor": "B1F", "requires_cutter": True},
+        ).json()
+        ordinary_loc = client.post(
             "/api/locations",
-            json={"name": "B1F-A", "floor": "B1F"},
+            json={"name": "B1F-B", "floor": "B1F"},
         ).json()
         thirty = client.post(
             "/api/items",
             json={
                 "name": "一般 30% 物品",
-                "location_ids": [loc["id"]],
+                "location_ids": [cutter_loc["id"]],
                 "bag_pct": 30,
                 "type": "secondary",
-                "requires_cutter": True,
             },
         ).json()
         seventy = client.post(
             "/api/items",
             json={
                 "name": "一般 70% 物品",
-                "location_ids": [loc["id"]],
+                "location_ids": [ordinary_loc["id"]],
                 "bag_pct": 70,
                 "type": "secondary",
             },
@@ -2065,3 +2068,167 @@ def test_plans_api_reads_current_item_eligibility_flags_not_sighting_snapshots(t
     assert excluded["warnings"][0]["code"] == "requested_item_ineligible"
     assert [row["item"]["name"] for row in allowed["selected"]] == ["動態旗標"]
     assert allowed["excluded_items"] == []
+
+
+# ---------------------------------------------------------------------------
+# v10：資格跟隨點位，而非展品主檔
+# ---------------------------------------------------------------------------
+
+def test_location_eligibility_is_api_boolean_and_known_sighting_ignores_legacy_item_flags(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        location = client.post(
+            "/api/locations",
+            json={
+                "name": "雙人展櫃", "floor": "B1F",
+                "requires_two_players": True, "requires_cutter": False,
+            },
+        )
+        assert location.status_code == 201
+        location = location.json()
+        assert location["requires_two_players"] is True
+        assert location["requires_cutter"] is False
+
+        item = client.post(
+            "/api/items",
+            json={
+                "name": "同一件可在不同點位", "bag_pct": 20,
+                "location_ids": [location["id"]],
+                # Kept solely as a legacy field; it must not override the
+                # known location's rules.
+                "requires_two_players": False, "requires_cutter": True,
+            },
+        ).json()
+        run = client.post("/api/runs", json={"players": 1}).json()
+        sighting = client.post(
+            "/api/sightings",
+            json={"run_id": run["id"], "item_id": item["id"], "price": 100, "is_requested": True},
+        ).json()
+
+        assert sighting["location_id"] == location["id"]
+        assert sighting["eligibility_source"] == "location"
+        assert sighting["eligibility_requires_two_players"] is True
+        assert sighting["eligibility_requires_cutter"] is False
+        # Raw retained fields are intentionally distinguishable from effective
+        # location facts, so old clients cannot accidentally become authority.
+        assert sighting["item_requires_two_players"] is False
+        assert sighting["item_requires_cutter"] is True
+
+        client.put(f"/api/runs/{run['id']}", json={"cutter_mode": "not_acquired"})
+        excluded = client.get(f"/api/plans/{run['id']}").json()["plans"][0]
+        assert excluded["excluded_items"][0]["reasons"] == ["requires_two_players"]
+
+        # Changing the legacy item flags cannot make a known display case legal.
+        client.put(
+            f"/api/items/{item['id']}",
+            json={"requires_two_players": False, "requires_cutter": False},
+        )
+        still_excluded = client.get(f"/api/plans/{run['id']}").json()["plans"][0]
+        assert still_excluded["excluded_items"][0]["reasons"] == ["requires_two_players"]
+
+        # The location is the live authority and immediately changes the plan.
+        changed = client.put(
+            f"/api/locations/{location['id']}",
+            json={"requires_two_players": False, "requires_cutter": False},
+        )
+        assert changed.status_code == 200
+        assert changed.json()["requires_two_players"] is False
+        allowed = client.get(f"/api/plans/{run['id']}").json()["plans"][0]
+        assert [entry["item"]["name"] for entry in allowed["selected"]] == ["同一件可在不同點位"]
+
+
+def test_mixed_candidate_location_rules_are_unresolved_and_conservatively_excluded(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        two_player = client.post(
+            "/api/locations",
+            json={"name": "A 雙人", "floor": "B1F", "requires_two_players": True},
+        ).json()
+        cutter = client.post(
+            "/api/locations",
+            json={"name": "B 切割", "floor": "B1F", "requires_cutter": True},
+        ).json()
+        item = client.post(
+            "/api/items",
+            json={
+                "name": "共用池未知位置", "bag_pct": 20,
+                "location_ids": [two_player["id"], cutter["id"]],
+            },
+        ).json()
+        run = client.post("/api/runs", json={"players": 2}).json()
+        client.put(f"/api/runs/{run['id']}", json={"cutter_mode": "purchased"})
+        sighting = client.post(
+            "/api/sightings",
+            json={"run_id": run["id"], "item_id": item["id"], "price": 100, "is_requested": True},
+        ).json()
+
+        assert sighting["location_id"] is None
+        assert sighting["eligibility_source"] == "mixed_candidates"
+        assert sighting["eligibility_requires_two_players"] is None
+        assert sighting["eligibility_requires_cutter"] is None
+        assert sighting["location_eligibility_unresolved"] is True
+
+        # With two players and a purchased cutter, neither unknown rule can
+        # affect this plan, so the mixed candidate remains selectable and its
+        # nullable eligibility fields stay None.
+        resolved_for_plan = client.get(f"/api/plans/{run['id']}").json()["plans"][1]
+        assert resolved_for_plan["excluded_items"] == []
+        assert [entry["item"]["name"] for entry in resolved_for_plan["selected"]] == ["共用池未知位置"]
+        assert resolved_for_plan["selected"][0]["item"]["requires_two_players"] is None
+        assert resolved_for_plan["selected"][0]["item"]["requires_cutter"] is None
+
+        # The same unresolved sighting is conservatively excluded only in the
+        # plans where each unknown rule could matter.
+        one_player = client.get(f"/api/optimizer/{run['id']}?players=1").json()
+        assert one_player["excluded_items"][0]["reasons"] == ["requires_two_players_unresolved"]
+        one_warning = next(w for w in one_player["warnings"] if w["code"] == "location_eligibility_unresolved")
+        assert one_warning["reasons"] == ["requires_two_players_unresolved"]
+        no_cutter = client.put(f"/api/runs/{run['id']}", json={"cutter_mode": "not_acquired"})
+        assert no_cutter.status_code == 200
+        no_cutter_plan = client.get(f"/api/optimizer/{run['id']}?players=2").json()
+        assert no_cutter_plan["excluded_items"][0]["reasons"] == ["requires_cutter_unresolved"]
+        client.put(f"/api/runs/{run['id']}", json={"cutter_mode": "purchased"})
+
+        # Assigning the actual point resolves the ambiguity and uses its rules.
+        assigned = client.put(
+            f"/api/sightings/{sighting['uid']}", json={"location_id": cutter["id"]}
+        ).json()
+        assert assigned["eligibility_source"] == "location"
+        assert assigned["eligibility_requires_two_players"] is False
+        assert assigned["eligibility_requires_cutter"] is True
+        resolved_plan = client.get(f"/api/plans/{run['id']}").json()["plans"][1]
+        assert [entry["item"]["name"] for entry in resolved_plan["selected"]] == ["共用池未知位置"]
+
+
+def test_no_candidate_location_uses_deprecated_item_flags_as_legacy_fallback(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        item = client.post(
+            "/api/items",
+            json={"name": "無點位舊資料", "bag_pct": 20, "requires_cutter": True},
+        ).json()
+        run = client.post("/api/runs", json={"players": 1}).json()
+        client.put(f"/api/runs/{run['id']}", json={"cutter_mode": "not_acquired"})
+        sighting = client.post(
+            "/api/sightings",
+            json={"run_id": run["id"], "item_id": item["id"], "price": 100},
+        ).json()
+        assert sighting["candidate_location_ids"] == []
+        assert sighting["eligibility_source"] == "legacy_item"
+        assert sighting["eligibility_requires_cutter"] is True
+        plan = client.get(f"/api/plans/{run['id']}").json()["plans"][0]
+        assert plan["excluded_items"][0]["reasons"] == ["requires_cutter"]
+
+
+def test_location_eligibility_update_may_be_omitted_but_not_null(tmp_path):
+    client = make_client(tmp_path)
+    with client:
+        location = client.post(
+            "/api/locations",
+            json={"name": "驗證點位", "floor": "B1F", "requires_two_players": True},
+        ).json()
+        untouched = client.put(f"/api/locations/{location['id']}", json={"name": "驗證點位二"})
+        assert untouched.status_code == 200
+        assert untouched.json()["requires_two_players"] is True
+        for field in ("requires_two_players", "requires_cutter"):
+            assert client.put(f"/api/locations/{location['id']}", json={field: None}).status_code == 422

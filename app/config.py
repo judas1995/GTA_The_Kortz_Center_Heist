@@ -260,6 +260,47 @@ def _preset_item_locations_are_exhaustive(item: dict[str, Any]) -> bool:
     return "locations" in item
 
 
+def _legacy_item_eligibility(item: dict[str, Any]) -> dict[str, bool]:
+    """Read v9 item-level flags for compatibility with old preset files.
+
+    v10 makes the display location authoritative.  Old preset files may still
+    carry the two item keys, so callers normalize a true legacy flag into every
+    candidate location (conservative OR) instead of silently leaving the rule
+    stranded on the deprecated item row.
+    """
+    return {
+        flag: bool(item.get(flag, False))
+        for flag in ("requires_two_players", "requires_cutter")
+    }
+
+
+def _apply_legacy_flags_to_locations(
+    conn: sqlite3.Connection,
+    location_ids: list[int],
+    item: dict[str, Any],
+) -> bool:
+    """OR old item-level restrictions into each referenced location.
+
+    Returns whether at least one legacy flag was present and true.  Explicit
+    location flags can only be strengthened by this compatibility path; they
+    are never cleared by an old preset.
+    """
+    legacy = _legacy_item_eligibility(item)
+    if not any(legacy.values()):
+        return False
+    for location_id in location_ids:
+        location = db_module.get_location(conn, location_id)
+        if location is None:
+            continue
+        fields = {
+            flag: bool(location.get(flag, False) or legacy[flag])
+            for flag in legacy
+        }
+        if any(fields[flag] != bool(location.get(flag, False)) for flag in fields):
+            db_module.update_location(conn, location_id, **fields)
+    return True
+
+
 def load_preset(
     conn: sqlite3.Connection, base_dir: Optional[Path] = None
 ) -> Optional[dict[str, Any]]:
@@ -289,6 +330,8 @@ def load_preset(
             x=loc.get("x"),
             y=loc.get("y"),
             show_on_map=loc.get("show_on_map", default_show),
+            requires_two_players=loc.get("requires_two_players", False),
+            requires_cutter=loc.get("requires_cutter", False),
         )
         name_to_location_id[loc["name"]] = created["id"]
 
@@ -298,6 +341,9 @@ def load_preset(
         # 兩個 key 都沒帶）在這個情境下等同於「空池」。
         loc_names = _preset_item_location_names(item) or []
         location_ids = [name_to_location_id[n] for n in loc_names if n in name_to_location_id]
+        # v9 舊 preset 把資格放在 item；在 v10 仍須把限制帶到每個候選
+        # 展品位置，否則 location authority 會把它錯當成無限制。
+        _apply_legacy_flags_to_locations(conn, location_ids, item)
         db_module.create_item(
             conn,
             name=item["name"],
@@ -340,6 +386,8 @@ def reapply_preset(
     locations_updated = 0
     items_created = 0
     items_updated = 0
+    deprecated_item_flag_count = 0
+    deprecated_item_names: list[str] = []
 
     name_to_location_id: dict[str, int] = {}
     for loc in preset.get("locations", []):
@@ -347,14 +395,19 @@ def reapply_preset(
         default_show = floor != "VAULT"
         existing = db_module.get_location_by_name(conn, loc["name"])
         if existing is not None:
-            db_module.update_location(
-                conn,
-                existing["id"],
-                floor=floor,
-                x=loc.get("x"),
-                y=loc.get("y"),
-                show_on_map=loc.get("show_on_map", default_show),
-            )
+            location_fields: dict[str, Any] = {
+                "floor": floor,
+                "x": loc.get("x"),
+                "y": loc.get("y"),
+                "show_on_map": loc.get("show_on_map", default_show),
+            }
+            # A legacy preset has no location-level eligibility.  On reapply,
+            # absence must preserve a user's point-by-point corrections rather
+            # than silently reset them to false.
+            for flag in ("requires_two_players", "requires_cutter"):
+                if flag in loc:
+                    location_fields[flag] = loc[flag]
+            db_module.update_location(conn, existing["id"], **location_fields)
             name_to_location_id[loc["name"]] = existing["id"]
             locations_updated += 1
         else:
@@ -365,6 +418,8 @@ def reapply_preset(
                 x=loc.get("x"),
                 y=loc.get("y"),
                 show_on_map=loc.get("show_on_map", default_show),
+                requires_two_players=loc.get("requires_two_players", False),
+                requires_cutter=loc.get("requires_cutter", False),
             )
             name_to_location_id[loc["name"]] = created["id"]
             locations_created += 1
@@ -382,16 +437,20 @@ def reapply_preset(
                 if location_id is not None:
                     location_ids.append(location_id)
         existing_item = db_module.get_item_by_name(conn, item["name"])
+        legacy_flags_present = [
+            flag for flag in ("requires_two_players", "requires_cutter") if flag in item
+        ]
+        if legacy_flags_present:
+            deprecated_item_flag_count += len(legacy_flags_present)
+            deprecated_item_names.append(str(item.get("name", "")))
         if existing_item is not None:
             update_fields: dict[str, Any] = {
                 "bag_pct": item.get("bag_pct", 0.0),
                 "type": item.get("type", "secondary"),
             }
-            # 資格旗標的每個 key 都獨立處理：重新套用時，preset 沒明確提到
-            # 的欄位要保留使用者在本機主檔做的修正，不能以預設 false 覆寫。
-            for flag in ("requires_two_players", "requires_cutter"):
-                if flag in item:
-                    update_fields[flag] = item[flag]
+            # v9 item-level eligibility keys are intentionally ignored on
+            # reapply.  They are deprecated in v10; only explicit location
+            # entries may change point-level authority.
             # M4：preset 沒帶 locations/location 這個 key 時 location_ids 是
             # None——不傳這個 key 給 update_item，維持既有輪換池成員不變
             # （db.update_item 用 sentinel 分辨「沒帶」跟「帶了空清單」，見
@@ -419,14 +478,27 @@ def reapply_preset(
                 location_ids=location_ids or [],
                 bag_pct=item.get("bag_pct", 0.0),
                 type_=item.get("type", "secondary"),
-                requires_two_players=item.get("requires_two_players", False),
-                requires_cutter=item.get("requires_cutter", False),
+                # Reapply is not the empty-DB compatibility path: deprecated
+                # item flags are ignored even for newly created rows.
+                requires_two_players=False,
+                requires_cutter=False,
             )
             items_created += 1
 
+    warnings: list[dict[str, Any]] = []
+    if deprecated_item_flag_count:
+        warnings.append({
+            "code": "deprecated_item_eligibility_flags",
+            "count": deprecated_item_flag_count,
+            "item_names": sorted(set(name for name in deprecated_item_names if name)),
+            "message": "preset 的展品資格欄位已棄用；reapply 已忽略，未修改展品或點位資格。",
+        })
     return {
         "locations_created": locations_created,
         "locations_updated": locations_updated,
         "items_created": items_created,
         "items_updated": items_updated,
+        "deprecated_item_flag_count": deprecated_item_flag_count,
+        "deprecated_item_flags_ignored": deprecated_item_flag_count,
+        "warnings": warnings,
     }

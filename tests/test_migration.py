@@ -532,19 +532,26 @@ def _make_v8_db(path) -> None:
     conn.close()
 
 
-def test_v8_to_v9_adds_item_eligibility_flags_as_false_json_booleans(tmp_path):
-    db_path = tmp_path / "v8_to_v9.db"
+def test_v8_to_v10_adds_legacy_item_and_location_eligibility_flags_as_false_json_booleans(tmp_path):
+    db_path = tmp_path / "v8_to_v10.db"
     _make_v8_db(db_path)
 
     conn = db.get_connection(db_path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         columns = {
             row["name"]: row for row in conn.execute("PRAGMA table_info(items)").fetchall()
         }
         for name in ("requires_two_players", "requires_cutter"):
             assert columns[name]["notnull"] == 1
             assert str(columns[name]["dflt_value"]) == "0"
+
+        location_columns = {
+            row["name"]: row for row in conn.execute("PRAGMA table_info(locations)").fetchall()
+        }
+        for name in ("requires_two_players", "requires_cutter"):
+            assert location_columns[name]["notnull"] == 1
+            assert str(location_columns[name]["dflt_value"]) == "0"
 
         item = db.get_item_by_name(conn, "女公爵")
         assert item is not None
@@ -554,6 +561,9 @@ def test_v8_to_v9_adds_item_eligibility_flags_as_false_json_booleans(tmp_path):
 
         # 每個公開 item 讀取路徑都要移除 legacy location_id 並回傳 JSON bool。
         location_id = item["location_ids"][0]
+        location = db.get_location(conn, location_id)
+        assert location["requires_two_players"] is False
+        assert location["requires_cutter"] is False
         item_views = [
             db.list_items(conn)[0],
             db.get_item(conn, item["id"]),
@@ -583,18 +593,21 @@ def test_v8_to_v9_adds_item_eligibility_flags_as_false_json_booleans(tmp_path):
         reopened.close()
 
 
-def test_fresh_v9_db_creates_item_flags_defaulting_false(tmp_path):
-    conn = db.get_connection(tmp_path / "fresh_v9.db")
+def test_fresh_v10_db_creates_location_and_legacy_item_flags_defaulting_false(tmp_path):
+    conn = db.get_connection(tmp_path / "fresh_v10.db")
     try:
         item = db.create_item(conn, name="新展品")
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        location = db.create_location(conn, name="新點位", floor="B1F")
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         assert item["requires_two_players"] is False
         assert item["requires_cutter"] is False
+        assert location["requires_two_players"] is False
+        assert location["requires_cutter"] is False
     finally:
         conn.close()
 
 
-def test_v9_migration_tolerates_one_existing_flag_and_preserves_true_on_rerun(tmp_path):
+def test_v9_to_v10_migration_tolerates_one_existing_item_flag_and_backfills_location_on_rerun(tmp_path):
     db_path = tmp_path / "partial_v9.db"
     _make_v8_db(db_path)
     raw = sqlite3.connect(str(db_path))
@@ -610,6 +623,9 @@ def test_v9_migration_tolerates_one_existing_flag_and_preserves_true_on_rerun(tm
         item = db.get_item_by_name(conn, "女公爵")
         assert item["requires_two_players"] is True
         assert item["requires_cutter"] is False
+        loc = db.get_location(conn, item["location_ids"][0])
+        assert loc["requires_two_players"] is True
+        assert loc["requires_cutter"] is False
         columns = [
             row["name"] for row in conn.execute("PRAGMA table_info(items)").fetchall()
         ]
@@ -625,9 +641,84 @@ def test_v9_migration_tolerates_one_existing_flag_and_preserves_true_on_rerun(tm
 
     reopened = db.get_connection(db_path)
     try:
-        assert reopened.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert reopened.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         item = db.get_item_by_name(reopened, "女公爵")
         assert item["requires_two_players"] is True
         assert item["requires_cutter"] is False
+        loc = db.get_location(reopened, item["location_ids"][0])
+        assert loc["requires_two_players"] is True
+        assert loc["requires_cutter"] is False
+    finally:
+        reopened.close()
+
+
+def test_v9_to_v10_backfills_each_location_with_or_of_legacy_item_flags(tmp_path):
+    """Migration must be conservative: no old restricted item becomes allowed.
+
+    The two legacy flags can come from different items in the same rotation
+    pool, so each location column is independently ORed across that pool.
+    """
+    db_path = tmp_path / "v9_to_v10_or.db"
+    _make_v8_db(db_path)
+    raw = sqlite3.connect(str(db_path))
+    raw.execute("ALTER TABLE items ADD COLUMN requires_two_players INTEGER NOT NULL DEFAULT 0")
+    raw.execute("ALTER TABLE items ADD COLUMN requires_cutter INTEGER NOT NULL DEFAULT 0")
+    raw.execute("UPDATE items SET requires_two_players = 1 WHERE name = '女公爵'")
+    raw.execute(
+        "INSERT INTO items (name, bag_pct, type, requires_cutter) VALUES ('需切割器舊貨', 30, 'secondary', 1)"
+    )
+    raw.execute("INSERT INTO item_locations (item_id, location_id) VALUES (2, 1)")
+    raw.execute("PRAGMA user_version = 9")
+    raw.commit()
+    raw.close()
+
+    conn = db.get_connection(db_path)
+    try:
+        location = db.get_location(conn, 1)
+        assert location["requires_two_players"] is True
+        assert location["requires_cutter"] is True
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+    finally:
+        conn.close()
+
+
+def test_v10_partial_location_columns_are_backfilled_once_and_marker_preserves_later_false_edit(tmp_path):
+    """Pre-created v10 columns do not imply that the conservative backfill ran.
+
+    The first open must still recover restrictions from v9 item flags.  Once
+    that pass is complete, an accidental user_version rollback must not OR the
+    legacy flags over a deliberate point-level false correction.
+    """
+    db_path = tmp_path / "v10_partial_location_columns.db"
+    _make_v8_db(db_path)
+    raw = sqlite3.connect(str(db_path))
+    raw.execute("ALTER TABLE items ADD COLUMN requires_two_players INTEGER NOT NULL DEFAULT 0")
+    raw.execute("ALTER TABLE items ADD COLUMN requires_cutter INTEGER NOT NULL DEFAULT 0")
+    raw.execute("UPDATE items SET requires_two_players = 1, requires_cutter = 1 WHERE name = '女公爵'")
+    # Simulate a crash after adding only one v10 location column.
+    raw.execute("ALTER TABLE locations ADD COLUMN requires_two_players INTEGER NOT NULL DEFAULT 0")
+    raw.execute("PRAGMA user_version = 9")
+    raw.commit()
+    raw.close()
+
+    conn = db.get_connection(db_path)
+    try:
+        location = db.get_location(conn, 1)
+        assert location["requires_two_players"] is True
+        assert location["requires_cutter"] is True
+        assert conn.execute("SELECT value FROM schema_migration_state WHERE key = 'v10_location_eligibility_backfill'").fetchone()[0] == "complete"
+        # A later point-level correction is allowed to turn both restrictions
+        # off; the marker prevents a forced v10 rerun from resurrecting them.
+        conn.execute("UPDATE locations SET requires_two_players = 0, requires_cutter = 0 WHERE id = 1")
+        conn.execute("PRAGMA user_version = 8")
+        conn.commit()
+    finally:
+        conn.close()
+
+    reopened = db.get_connection(db_path)
+    try:
+        location = db.get_location(reopened, 1)
+        assert location["requires_two_players"] is False
+        assert location["requires_cutter"] is False
     finally:
         reopened.close()

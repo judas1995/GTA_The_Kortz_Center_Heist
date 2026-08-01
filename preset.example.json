@@ -1,21 +1,21 @@
 {
   "locations": [
-    { "name": "A1", "floor": "B1F", "x": 0.3, "y": 0.4 },
-    { "name": "B1", "floor": "B1F", "x": 0.5, "y": 0.4 },
-    { "name": "金庫", "floor": "VAULT", "x": null, "y": null }
+    { "name": "A1", "floor": "B1F", "x": 0.3, "y": 0.4, "requires_two_players": false, "requires_cutter": false },
+    { "name": "B1", "floor": "B1F", "x": 0.5, "y": 0.4, "requires_two_players": false, "requires_cutter": false },
+    { "name": "金庫", "floor": "VAULT", "x": null, "y": null, "requires_two_players": false, "requires_cutter": false }
   ],
   "items": [
-    { "name": "生育女神像（金）", "locations": ["A1", "B1"], "bag_pct": 0, "type": "secondary", "requires_two_players": false, "requires_cutter": false },
-    { "name": "女公爵", "locations": ["A1", "B1"], "bag_pct": 0, "type": "secondary", "requires_two_players": false, "requires_cutter": false },
-    { "name": "看到我嗎", "locations": ["A1", "B1"], "bag_pct": 0, "type": "secondary", "requires_two_players": false, "requires_cutter": false },
-    { "name": "古董手鐲", "locations": ["A1", "B1"], "bag_pct": 0, "type": "secondary", "requires_two_players": false, "requires_cutter": false },
-    { "name": "裝飾藝術風格戒指", "locations": [], "bag_pct": 0, "type": "secondary", "requires_two_players": false, "requires_cutter": false },
-    { "name": "古董戒指", "locations": [], "bag_pct": 0, "type": "secondary", "requires_two_players": false, "requires_cutter": false },
-    { "name": "拜占庭圓耳環", "locations": [], "bag_pct": 0, "type": "secondary", "requires_two_players": false, "requires_cutter": false },
-    { "name": "銘記永生（紫水晶）", "locations": [], "bag_pct": 0, "type": "secondary", "requires_two_players": false, "requires_cutter": false },
-    { "name": "裝飾用科卡爾彩蛋", "locations": [], "bag_pct": 0, "type": "secondary", "requires_two_players": false, "requires_cutter": false },
-    { "name": "螳螂捕蟬", "locations": [], "bag_pct": 0, "type": "secondary", "requires_two_players": false, "requires_cutter": false },
-    { "name": "淫蕩鞦韆六九號", "locations": ["金庫"], "bag_pct": 0, "type": "secondary", "requires_two_players": false, "requires_cutter": false },
-    { "name": "最後的放縱", "locations": [], "bag_pct": 0, "type": "primary", "requires_two_players": false, "requires_cutter": false }
+    { "name": "生育女神像（金）", "locations": ["A1", "B1"], "bag_pct": 0, "type": "secondary" },
+    { "name": "女公爵", "locations": ["A1", "B1"], "bag_pct": 0, "type": "secondary" },
+    { "name": "看到我嗎", "locations": ["A1", "B1"], "bag_pct": 0, "type": "secondary" },
+    { "name": "古董手鐲", "locations": ["A1", "B1"], "bag_pct": 0, "type": "secondary" },
+    { "name": "裝飾藝術風格戒指", "locations": [], "bag_pct": 0, "type": "secondary" },
+    { "name": "古董戒指", "locations": [], "bag_pct": 0, "type": "secondary" },
+    { "name": "拜占庭圓耳環", "locations": [], "bag_pct": 0, "type": "secondary" },
+    { "name": "銘記永生（紫水晶）", "locations": [], "bag_pct": 0, "type": "secondary" },
+    { "name": "裝飾用科卡爾彩蛋", "locations": [], "bag_pct": 0, "type": "secondary" },
+    { "name": "螳螂捕蟬", "locations": [], "bag_pct": 0, "type": "secondary" },
+    { "name": "淫蕩鞦韆六九號", "locations": ["金庫"], "bag_pct": 0, "type": "secondary" },
+    { "name": "最後的放縱", "locations": [], "bag_pct": 0, "type": "primary" }
   ]
 }

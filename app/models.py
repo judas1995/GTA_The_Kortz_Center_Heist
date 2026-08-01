@@ -16,6 +16,9 @@ class LocationCreate(BaseModel):
     x: Optional[float] = None
     y: Optional[float] = None
     show_on_map: bool = True
+    # v10：資格屬於展品所在的點位（門鎖／展櫃），不是展品主檔。
+    requires_two_players: bool = False
+    requires_cutter: bool = False
 
 
 class LocationUpdate(BaseModel):
@@ -24,6 +27,15 @@ class LocationUpdate(BaseModel):
     x: Optional[float] = None
     y: Optional[float] = None
     show_on_map: Optional[bool] = None
+    requires_two_players: Optional[bool] = None
+    requires_cutter: Optional[bool] = None
+
+    @field_validator("requires_two_players", "requires_cutter", mode="before")
+    @classmethod
+    def eligibility_flags_must_not_be_null(cls, value):
+        if value is None:
+            raise ValueError("location eligibility flags cannot be null")
+        return value
 
 
 # ---------------------------------------------------------------------------
@@ -40,6 +52,9 @@ class ItemCreate(BaseModel):
     # 計算跟著錯亂。上下界收斂在這裡（建立/更新兩個入口都要）。
     bag_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     type: str = Field(default="secondary", pattern="^(secondary|primary)$")
+    # v10 legacy input only.  New UI writes the equivalent flags on locations;
+    # these columns stay so old preset/API data with no candidate locations can
+    # still be planned conservatively.
     requires_two_players: bool = False
     requires_cutter: bool = False
 

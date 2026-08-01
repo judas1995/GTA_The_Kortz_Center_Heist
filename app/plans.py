@@ -29,8 +29,13 @@ class Loot:
     is_requested: bool = False
     kind: Literal["sighting", "postal_van"] = "sighting"
     estimated: bool = False
-    requires_two_players: bool = False
-    requires_cutter: bool = False
+    # v10: these are resolved from the sighting location, not copied from the
+    # item master.  ``None`` only occurs for a mixed candidate pool.
+    requires_two_players: bool | None = False
+    requires_cutter: bool | None = False
+    eligibility_source: str = "location"
+    candidate_location_ids: tuple[int, ...] = ()
+    location_eligibility_unresolved: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -107,10 +112,19 @@ def _ineligibility_reasons(loot: Loot, players: int, cutter_mode: str) -> list[s
         return []
 
     reasons: list[str] = []
-    if players == 1 and loot.requires_two_players:
-        reasons.append("requires_two_players")
-    if cutter_mode == "not_acquired" and loot.requires_cutter:
-        reasons.append("requires_cutter")
+    # An unknown rule matters only when it can change this plan.  Keep the
+    # nullable values as None in the public item payload; do not coerce them to
+    # False while constructing an ineligible/requested warning.
+    if players == 1:
+        if loot.requires_two_players is True:
+            reasons.append("requires_two_players")
+        elif loot.requires_two_players is None:
+            reasons.append("requires_two_players_unresolved")
+    if cutter_mode == "not_acquired":
+        if loot.requires_cutter is True:
+            reasons.append("requires_cutter")
+        elif loot.requires_cutter is None:
+            reasons.append("requires_cutter_unresolved")
     return reasons
 
 
@@ -138,6 +152,21 @@ def _eligible_candidates(
                     players=players,
                     item=loot,
                     reasons=reasons,
+                )
+            )
+        unresolved_reasons = [reason for reason in reasons if reason.endswith("_unresolved")]
+        if unresolved_reasons:
+            warnings.append(
+                _warning(
+                    "location_eligibility_unresolved",
+                    players=players,
+                    item=loot,
+                    reasons=unresolved_reasons,
+                    value={
+                        "eligibility_source": loot.eligibility_source,
+                        "candidate_location_ids": list(loot.candidate_location_ids),
+                        "unresolved_reasons": unresolved_reasons,
+                    },
                 )
             )
     return candidates, excluded_items, warnings
@@ -182,8 +211,11 @@ def calculate_plan(
             is_requested=bool(item.get("is_requested")),
             kind=item.get("kind", "sighting"),
             estimated=bool(item.get("estimated")),
-            requires_two_players=bool(item.get("requires_two_players")),
-            requires_cutter=bool(item.get("requires_cutter")),
+            requires_two_players=item.get("requires_two_players"),
+            requires_cutter=item.get("requires_cutter"),
+            eligibility_source=str(item.get("eligibility_source") or "location"),
+            candidate_location_ids=tuple(item.get("candidate_location_ids") or ()),
+            location_eligibility_unresolved=bool(item.get("location_eligibility_unresolved")),
         )
         warnings.append(
             _warning(

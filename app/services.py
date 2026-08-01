@@ -296,6 +296,90 @@ def fuzzy_match_item_detailed(
 # sighting 組裝（給 API / WS 用的完整 view）
 # ---------------------------------------------------------------------------
 
+def sighting_location_eligibility(
+    conn: sqlite3.Connection,
+    sighting: dict[str, Any],
+    item: dict[str, Any],
+) -> dict[str, Any]:
+    """Resolve the two pickup rules from a sighting's *location*.
+
+    v10 deliberately does not copy either rule into a sighting.  Correcting a
+    door/display-case rule must immediately affect both active and historical
+    plans.  The resolution order is deliberately narrow and auditable:
+
+    1. a known ``sighting.location_id`` reads that location directly;
+    2. an unassigned sighting with candidate locations may use a flag only when
+       every candidate agrees; any mixed flag is ``None``/unresolved;
+    3. a no-candidate legacy item falls back to its retained v9 item columns.
+
+    Mixed candidate rules are never guessed.  The plan layer excludes that
+    sighting until a user assigns a location and emits a machine-readable
+    ``location_eligibility_unresolved`` warning.
+    """
+    candidate_location_ids = db.get_item_location_ids(conn, item["id"])
+    location_id = sighting.get("location_id")
+    if location_id is not None:
+        location = db.get_location(conn, location_id)
+        if location is not None:
+            return {
+                "requires_two_players": bool(location["requires_two_players"]),
+                "requires_cutter": bool(location["requires_cutter"]),
+                "source": "location",
+                "unresolved": False,
+                "candidate_location_ids": candidate_location_ids,
+                "location_requires_two_players": bool(location["requires_two_players"]),
+                "location_requires_cutter": bool(location["requires_cutter"]),
+            }
+
+    if candidate_location_ids:
+        candidates = [
+            location
+            for lid in candidate_location_ids
+            if (location := db.get_location(conn, lid)) is not None
+        ]
+        # item_locations has FK protection, but treating an unexpectedly stale
+        # relation as unresolved is safer than silently treating it as open.
+        if len(candidates) == len(candidate_location_ids):
+            def consensus(field: str) -> bool | None:
+                values = {bool(location[field]) for location in candidates}
+                return values.pop() if len(values) == 1 else None
+
+            two_players = consensus("requires_two_players")
+            cutter = consensus("requires_cutter")
+            return {
+                "requires_two_players": two_players,
+                "requires_cutter": cutter,
+                "source": "candidate_consensus"
+                if two_players is not None and cutter is not None
+                else "mixed_candidates",
+                "unresolved": two_players is None or cutter is None,
+                "candidate_location_ids": candidate_location_ids,
+                "location_requires_two_players": None,
+                "location_requires_cutter": None,
+            }
+
+        return {
+            "requires_two_players": None,
+            "requires_cutter": None,
+            "source": "candidate_unavailable",
+            "unresolved": True,
+            "candidate_location_ids": candidate_location_ids,
+            "location_requires_two_players": None,
+            "location_requires_cutter": None,
+        }
+
+    # Backward compatibility only: a legacy catalogue entry with no possible
+    # location cannot be moved to the new authority without inventing a point.
+    return {
+        "requires_two_players": bool(item.get("requires_two_players")),
+        "requires_cutter": bool(item.get("requires_cutter")),
+        "source": "legacy_item",
+        "unresolved": False,
+        "candidate_location_ids": [],
+        "location_requires_two_players": None,
+        "location_requires_cutter": None,
+    }
+
 def sighting_to_view(conn: sqlite3.Connection, sighting: dict[str, Any]) -> dict[str, Any]:
     """把一筆 sighting 補上 item 名稱與 location 資訊，回傳給前端使用的完整 dict。
 
@@ -329,11 +413,18 @@ def sighting_to_view(conn: sqlite3.Connection, sighting: dict[str, Any]) -> dict
     if item is not None:
         view["item_name"] = item["name"]
         view["item_bag_pct"] = item["bag_pct"]
-        # 展品資格是主檔的即時事實，不是偵察當下的快照；後續修正主檔時，
-        # 同一筆 sighting 的 view 應自動反映最新值。
+        # The raw item flags remain visible for old integrations only.  New
+        # UI/plans use the effective location eligibility below.
         view["item_requires_two_players"] = item["requires_two_players"]
         view["item_requires_cutter"] = item["requires_cutter"]
-        view["candidate_location_ids"] = db.get_item_location_ids(conn, item["id"])
+        eligibility = sighting_location_eligibility(conn, sighting, item)
+        view["candidate_location_ids"] = eligibility["candidate_location_ids"]
+        view["eligibility_requires_two_players"] = eligibility["requires_two_players"]
+        view["eligibility_requires_cutter"] = eligibility["requires_cutter"]
+        view["location_requires_two_players"] = eligibility["location_requires_two_players"]
+        view["location_requires_cutter"] = eligibility["location_requires_cutter"]
+        view["eligibility_source"] = eligibility["source"]
+        view["location_eligibility_unresolved"] = eligibility["unresolved"]
         view["price_comparison"] = item_price_comparison(
             conn,
             item_id=item["id"],
@@ -346,6 +437,12 @@ def sighting_to_view(conn: sqlite3.Connection, sighting: dict[str, Any]) -> dict
         view["item_requires_two_players"] = None
         view["item_requires_cutter"] = None
         view["candidate_location_ids"] = []
+        view["eligibility_requires_two_players"] = None
+        view["eligibility_requires_cutter"] = None
+        view["location_requires_two_players"] = None
+        view["location_requires_cutter"] = None
+        view["eligibility_source"] = "unmatched"
+        view["location_eligibility_unresolved"] = False
         view["price_comparison"] = None
 
     location = (
@@ -1029,11 +1126,40 @@ def stats_items(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         location_ids = item.get("location_ids") or []
         locations = [db.get_location(conn, lid) for lid in location_ids]
         location_names = [loc["name"] for loc in locations if loc is not None]
+        location_eligibility = [
+            {
+                "location_id": loc["id"],
+                "name": loc["name"],
+                "requires_two_players": bool(loc["requires_two_players"]),
+                "requires_cutter": bool(loc["requires_cutter"]),
+            }
+            for loc in locations
+            if loc is not None
+        ]
+        def _location_eligibility_label(entry: dict[str, Any]) -> str:
+            rules = [
+                label for label, enabled in (
+                    ("雙人", entry["requires_two_players"]),
+                    ("切割器", entry["requires_cutter"]),
+                ) if enabled
+            ]
+            return f"{entry['name']}：{'＋'.join(rules) if rules else '無限制'}"
+
+        location_eligibility_text = (
+            "未分配（沿用舊版展品規則）"
+            if not location_eligibility
+            else "、".join(_location_eligibility_label(entry) for entry in location_eligibility)
+        )
         result.append({
             "item_id": item["id"],
             "name": item["name"],
             "location_ids": location_ids,
             "location_names": location_names,
+            # v10 authority.  Legacy item flags remain below solely to avoid
+            # breaking old callers; a new UI must render this per-location
+            # list rather than presenting a false item-level rule.
+            "location_eligibility": location_eligibility,
+            "location_eligibility_text": location_eligibility_text,
             "bag_pct": bag_pct,
             "requires_two_players": item["requires_two_players"],
             "requires_cutter": item["requires_cutter"],
@@ -1079,6 +1205,8 @@ def stats_locations(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "location_id": loc["id"],
             "name": loc["name"],
             "floor": loc["floor"],
+            "requires_two_players": bool(loc["requires_two_players"]),
+            "requires_cutter": bool(loc["requires_cutter"]),
             "items": item_stats,
         })
     return result

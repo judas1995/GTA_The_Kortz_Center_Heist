@@ -88,6 +88,12 @@ CREATE INDEX IF NOT EXISTS idx_item_locations_item ON item_locations(item_id);
 CREATE INDEX IF NOT EXISTS idx_item_locations_location ON item_locations(location_id);
 CREATE INDEX IF NOT EXISTS idx_sightings_run ON sightings(run_id);
 CREATE INDEX IF NOT EXISTS idx_sightings_item ON sightings(item_id);
+
+-- Internal markers for migrations whose DDL can be partially pre-applied.
+CREATE TABLE IF NOT EXISTS schema_migration_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -316,6 +322,84 @@ def _migrate_v9_item_eligibility_flags(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_v10_location_eligibility_flags(conn: sqlite3.Connection) -> None:
+    """v9 -> v10：資格規則的權威由展品移到點位。
+
+    「是否需要兩人」及「是否需要切割器」取決於實際展品所在的點位，而不是
+    展品名稱。``items`` 上的 v9 欄位刻意保留：沒有任何候選點位的舊展品仍可
+    用它們當 legacy fallback，也不會讓舊版 API/預設檔立即失效；但只要
+    sighting 已知（或能從輪換池推定）點位，規則一律讀 ``locations``。
+
+    既有資料沒有足夠資訊把同一展品的兩種規則拆回各個點位，因此採保守回填：
+    每個點位的每一欄取其 item_locations 輪換池中舊 item 欄位的 OR。這保證
+    升級後不會把原本受限制的任何舊展品錯放成可取得；使用者可再依實際門鎖/
+    展櫃位置逐點修正。
+    """
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS schema_migration_state (
+               key TEXT PRIMARY KEY,
+               value TEXT NOT NULL
+           )"""
+    )
+    columns = _column_names(conn, "locations")
+    needs_two_players_backfill = "requires_two_players" not in columns
+    needs_cutter_backfill = "requires_cutter" not in columns
+    if needs_two_players_backfill:
+        conn.execute(
+            "ALTER TABLE locations ADD COLUMN requires_two_players INTEGER NOT NULL DEFAULT 0"
+        )
+    if needs_cutter_backfill:
+        conn.execute(
+            "ALTER TABLE locations ADD COLUMN requires_cutter INTEGER NOT NULL DEFAULT 0"
+        )
+
+    # A deployment can have partially applied the v10 DDL before its
+    # user_version was advanced (for example, one column already exists with
+    # the default zero).  Column existence is therefore not a sufficient
+    # completion marker.  Run the conservative OR exactly once, then record a
+    # durable marker so an accidental later rerun cannot overwrite a user's
+    # point-level false correction.
+    marker = conn.execute(
+        "SELECT value FROM schema_migration_state WHERE key = 'v10_location_eligibility_backfill'"
+    ).fetchone()
+    if marker is not None:
+        return
+
+    # MAX(existing, legacy_pool_OR) preserves a pre-created true value while
+    # recovering restrictions from old item-level flags.  EXISTS rather than
+    # SUM keeps this correct for empty pools and old SQLite versions.
+    conn.execute(
+        """UPDATE locations
+           SET requires_two_players = MAX(
+                 COALESCE(requires_two_players, 0),
+                 CASE WHEN EXISTS (
+                     SELECT 1
+                     FROM item_locations il
+                     JOIN items i ON i.id = il.item_id
+                     WHERE il.location_id = locations.id
+                       AND COALESCE(i.requires_two_players, 0) != 0
+                 ) THEN 1 ELSE 0 END
+               )"""
+    )
+    conn.execute(
+        """UPDATE locations
+           SET requires_cutter = MAX(
+                 COALESCE(requires_cutter, 0),
+                 CASE WHEN EXISTS (
+                     SELECT 1
+                     FROM item_locations il
+                     JOIN items i ON i.id = il.item_id
+                     WHERE il.location_id = locations.id
+                       AND COALESCE(i.requires_cutter, 0) != 0
+                 ) THEN 1 ELSE 0 END
+               )"""
+    )
+    conn.execute(
+        """INSERT INTO schema_migration_state(key, value)
+           VALUES ('v10_location_eligibility_backfill', 'complete')"""
+    )
+
+
 # 版本號 -> 升級函式。升級到版本 N 的函式負責把資料庫從「版本 N-1 的形狀」
 # 改成「版本 N 的形狀」。
 _MIGRATIONS = {
@@ -327,9 +411,10 @@ _MIGRATIONS = {
     7: _migrate_v7_add_sighting_review_reason,
     8: _migrate_v8_run_economics,
     9: _migrate_v9_item_eligibility_flags,
+    10: _migrate_v10_location_eligibility_flags,
 }
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 def _connect(db_path: PathLike) -> sqlite3.Connection:
@@ -393,17 +478,27 @@ def _rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
 
 def list_locations(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     cur = conn.execute("SELECT * FROM locations ORDER BY id")
-    return _rows(cur.fetchall())
+    return [_location_to_view(location) for location in _rows(cur.fetchall())]
 
 
 def get_location(conn: sqlite3.Connection, location_id: int) -> Optional[dict[str, Any]]:
     cur = conn.execute("SELECT * FROM locations WHERE id = ?", (location_id,))
-    return _row(cur.fetchone())
+    location = _row(cur.fetchone())
+    return _location_to_view(location) if location is not None else None
 
 
 def get_location_by_name(conn: sqlite3.Connection, name: str) -> Optional[dict[str, Any]]:
     cur = conn.execute("SELECT * FROM locations WHERE name = ?", (name,))
-    return _row(cur.fetchone())
+    location = _row(cur.fetchone())
+    return _location_to_view(location) if location is not None else None
+
+
+def _location_to_view(location: dict[str, Any]) -> dict[str, Any]:
+    """Normalize SQLite integer booleans at the API/consumer boundary."""
+    location["show_on_map"] = bool(location.get("show_on_map", 0))
+    location["requires_two_players"] = bool(location.get("requires_two_players", 0))
+    location["requires_cutter"] = bool(location.get("requires_cutter", 0))
+    return location
 
 
 def create_location(
@@ -413,11 +508,19 @@ def create_location(
     x: Optional[float] = None,
     y: Optional[float] = None,
     show_on_map: bool = True,
+    requires_two_players: bool = False,
+    requires_cutter: bool = False,
     commit: bool = True,
 ) -> dict[str, Any]:
     cur = conn.execute(
-        "INSERT INTO locations (name, floor, x, y, show_on_map) VALUES (?, ?, ?, ?, ?)",
-        (name, floor, x, y, 1 if show_on_map else 0),
+        """INSERT INTO locations
+           (name, floor, x, y, show_on_map, requires_two_players, requires_cutter)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (
+            name, floor, x, y, 1 if show_on_map else 0,
+            1 if requires_two_players else 0,
+            1 if requires_cutter else 0,
+        ),
     )
     if commit:
         conn.commit()
@@ -427,12 +530,16 @@ def create_location(
 def update_location(
     conn: sqlite3.Connection, location_id: int, commit: bool = True, **fields: Any
 ) -> Optional[dict[str, Any]]:
-    allowed = {"name", "floor", "x", "y", "show_on_map"}
+    allowed = {
+        "name", "floor", "x", "y", "show_on_map",
+        "requires_two_players", "requires_cutter",
+    }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return get_location(conn, location_id)
-    if "show_on_map" in updates:
-        updates["show_on_map"] = 1 if updates["show_on_map"] else 0
+    for bool_field in ("show_on_map", "requires_two_players", "requires_cutter"):
+        if bool_field in updates:
+            updates[bool_field] = 1 if updates[bool_field] else 0
     set_clause = ", ".join(f"{k} = ?" for k in updates)
     values = list(updates.values()) + [location_id]
     conn.execute(f"UPDATE locations SET {set_clause} WHERE id = ?", values)
