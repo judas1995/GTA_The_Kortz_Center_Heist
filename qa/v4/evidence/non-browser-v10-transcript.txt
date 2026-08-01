@@ -1,0 +1,91 @@
+v10 non-browser QA transcript
+================================
+
+Source: 52a376deb78dc3012d2be494299cf64a3ee04e37
+Candidate: build/qa-item10/52a376deb78dc3012d2be494299cf64a3ee04e37/candidate/KortzHeistTracker.exe
+Repository-root data: not read, copied, or modified.
+
+Build used for the candidate
+----------------------------
+
+Command:
+  .\.venv\Scripts\python.exe -m PyInstaller build.spec --noconfirm
+
+Recorded original QA build timing:
+  elapsed 83.2 seconds (the original terminal did not retain exact start/end stamps)
+  dist output file creation was approximately 2026-08-01 20:14:46 +08:00;
+  the candidate copy was created approximately 2026-08-01 20:15:01 +08:00.
+  The candidate artifact identity below is the authoritative build record.
+
+Python syntax check:
+  .\.venv\Scripts\python.exe -m compileall -q app
+  PY_COMPILE=PASS
+
+Candidate artifact assertions:
+  SHA-256 59D4633C02D5AF44EBC561E0A996DA987E62A0757199DD948737F95D075BDADA
+  size 110098463 bytes
+  DOS MZ; PE signature PE\0\0; COFF machine 0x8664 (Windows x64)
+
+Diagnostic rebuild after browser QA (not the candidate)
+---------------------------------------------------------
+
+The following timed rebuild was run only to retain an exact build interval;
+its output was not copied over the QA candidate:
+
+  START 2026-08-01T20:44:38.4886884+08:00
+  END   2026-08-01T20:45:29.3148307+08:00
+  elapsed 50.8261423 seconds
+  command .\.venv\Scripts\python.exe -m PyInstaller build.spec --noconfirm
+  diagnostic dist SHA-256 CF88ECC32346C27D3F02040A92D771D23037C7D9228B9D5DBC8E97C272181B72
+  diagnostic dist size 110097459 bytes
+
+The diagnostic rebuild is intentionally not a release artifact.  The QA
+candidate remains the 59D... file above and was not overwritten.
+
+B15 — single instance
+---------------------
+
+  first root 147224 -> worker 132396; listener 127.0.0.1:8765
+  second launch PID 151292; exit code 1
+  result: sole listener/process tree unchanged
+  cleanup: worker 132396, then root 147224
+
+B16 — occupied-port fallback
+-----------------------------
+
+  holder root 147260 -> listener worker 147664; holder occupied 127.0.0.1:8765
+  candidate root 19820 -> worker 147008; selected port 8766
+  GET http://127.0.0.1:8766/api/ocr/control
+    HTTP 200 {"paused":true,"active_run_id":null}
+  cleanup: candidate worker 147008/root 19820, then holder worker 147664/root 147260
+
+B17 — restart auto-end
+----------------------
+
+  POST http://127.0.0.1:8765/api/runs
+    body {"players":1,"note":"QA B17 restart auto-end"}
+    HTTP 201; created run id 1
+  first candidate root 95932 -> worker 130156; exact tree stopped
+  restart root 150624 -> worker 146280
+  GET /api/runs/active -> null
+  GET /api/runs/1 -> ended_at 2026-08-01T20:22:03 (non-null)
+  GET /api/ocr/control -> {"paused":true,"active_run_id":null}
+  cleanup: worker 146280, then root 150624
+
+B18 — frozen startup / RapidOCR
+--------------------------------
+
+  GET / -> HTTP 200, text/html; charset=utf-8, HTML length 3252
+  GET /api/ocr/status -> HTTP 200
+    {"engine":"rapidocr","available":true,"message":"OCR 引擎就緒（RapidOCR / onnxruntime，PP-OCRv6 rec 模型，rec 字典 18710 字，不需要語言包）","paused":true}
+  GET /api/settings -> HTTP 200; ocr_engine rapidocr; cutter 70000; postal 120000
+  GET /api/ocr/control -> {"paused":true,"active_run_id":null}
+
+Retained runtime log
+---------------------
+
+Candidate-local `data/app.log` contains the startup recovery line:
+  2026-08-01 20:22:03,960 [INFO] app.api: 程式啟動時自動結束 1 筆未完成舊場次
+
+All candidate and holder trees were stopped by exact recorded PIDs.  No broad
+node/Python kill was used, and no candidate listener remained after cleanup.

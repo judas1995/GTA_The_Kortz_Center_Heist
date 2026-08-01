@@ -90,12 +90,12 @@
   - Commit：`feat(locations): move loot eligibility rules to exhibit positions`（功能 commit 必須包含本項測試）。
   - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，經 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 多輪 source 與 coverage finding 修正後通過，最終 Review PASS。
 
-- [ ] **10. 修正後 Browser QA、fresh x64 candidate 與報告**
+- [x] **10. 修正後 Browser QA、fresh x64 candidate 與報告**
   - 依賴：9。
   - 範圍：針對 v10 點位資格重構後的完整流程重新執行 browser QA；建置並驗證新的 Windows x64 候選 exe（不進版控），更新可追溯 QA 報告與證據。舊項目 8 的候選不可沿用作本項 release readiness。
-  - 驗收：涵蓋地圖／統計點位資格編輯、1–4 人方案、混合／空池／legacy fallback、進行中與歷史紀錄、排序與重開流程；fresh candidate 的 x64 架構與核心流程可啟動；阻斷問題修正並重測；completion commit 明確作為新的 release tag target；產物未被暫存或提交。
+  - 驗收：涵蓋地圖／統計點位資格編輯、1–4 人方案、混合／空池／legacy fallback、進行中與歷史紀錄、排序與重開流程；fresh candidate 的 x64 架構與核心流程可啟動；阻斷問題修正並重測；completion commit 明確作為新的 release tag target；產物未被暫存或提交。QA 報告與 evidence 位於 `qa/v4/QA-REPORT.md`、`qa/v4/evidence/browser-v10.md`、`qa/v4/evidence/non-browser-v10.md`、`qa/v4/evidence/non-browser-v10-transcript.txt` 及 `qa/v4/evidence/v10/`；fresh candidate SHA-256 = `59D4633C02D5AF44EBC561E0A996DA987E62A0757199DD948737F95D075BDADA`，大小 `110098463` bytes，確認為 Windows x64。
   - Commit：`test(qa): revalidate v10 candidate build and record browser QA`
-  - 實際模型紀錄：Plan = pending；Execute = pending；Review = pending；仲裁／finding 往復 = pending。
+  - 實際模型紀錄：Plan = `gpt-5.6-sol/high`；Execute = `gpt-5.6-terra/max`（Luna 不可用，經 `gpt-5.6-sol/max` 仲裁採用替代模型）；Review = `gpt-5.6-sol/xhigh`；仲裁／finding 往復 = 兩輪 QA evidence finding 修正後通過，最終 Review PASS。
 
 - [ ] **11. 發佈閘門：使用者更新資料後才打包／Release**
   - 依賴：10，以及使用者明確回覆「資料更新完成」。

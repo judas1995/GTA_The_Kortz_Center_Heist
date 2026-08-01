@@ -1,4 +1,39 @@
-# v4 Candidate QA Report
+# v10 Candidate QA Report (source 52a376d)
+
+Status: **PASS / NON-RELEASE** (B05–B07 partial Browser observation;
+source-contract supplement).  This item-10 candidate is source
+`52a376deb78dc3012d2be494299cf64a3ee04e37`, with fresh x64 build, non-browser
+B15–B18 evidence, and connected in-app Browser B01–B14 evidence (with
+explicit partial rows and follow-up coverage) recorded in
+[non-browser-v10.md](evidence/non-browser-v10.md) and
+[browser-v10.md](evidence/browser-v10.md).  The old item-8 candidate below is
+retained for audit history only and **must not be used as a release/tag
+target**.
+
+Candidate identity: SHA-256
+`59D4633C02D5AF44EBC561E0A996DA987E62A0757199DD948737F95D075BDADA`,
+`110098463` bytes, DOS `MZ`, PE `PE\0\0`, COFF `0x8664` (Windows x64).
+Browser history/location-rule evidence includes
+[`v10/history-location-rules.jpg`](evidence/v10/history-location-rules.jpg), a
+before/after capture with the checked/是 state above and unchecked/否 state
+below, and [`v10/history-follow-up.jpg`](evidence/v10/history-follow-up.jpg)
+for the ended-run four-plan/history follow-up.
+
+The Browser evidence is intentionally conservative: B05–B07 retain
+**PARTIAL** status because the session did not directly inject a concurrent
+catalog echo or failed PUT/refresh; source contract tests cover those
+pending/rollback paths.  These are documented, non-blocking Browser
+observation limitations rather than unresolved product defects.  The candidate
+is the release-readiness target pending reviewer sign-off and packaging.
+
+The fresh candidate is isolated under the ignored path
+`build/qa-item10/52a376deb78dc3012d2be494299cf64a3ee04e37/candidate/`; no
+repository-root `data/` was read, copied, or modified.  No tag, release, or
+archive has been created; packaging/reviewer sign-off remains outstanding.
+
+---
+
+# Historical v4 Candidate QA Report (retained; not release)
 
 Status: **PASS**.  Browser checks B01–B14 and non-browser candidate checks
 B15–B18 passed on the isolated post-fix build below.  After the final browser
